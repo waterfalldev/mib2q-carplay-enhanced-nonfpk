@@ -43,6 +43,7 @@
         AirPlayReceiverSessionRequestUI;
         AirPlayReceiverSessionSetNightMode;
         AirPlayReceiverSessionSetup;
+        AirPlayReceiverSessionSetSecurityInfo;
         AirPlayReceiverSessionTearDown;
         AirTunesServer_EnsureCreated;
         AudioSessionGetSupportedInputFormats;

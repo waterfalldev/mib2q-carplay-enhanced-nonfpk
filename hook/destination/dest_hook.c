@@ -122,7 +122,7 @@ static void ensure_cond_init(void) {
     pthread_once(&g_dest_cond_once, init_cond_once);
 }
 
-static void deadline_after_ms(struct timespec* ts, int ms) {
+static void dest_deadline_after_ms(struct timespec* ts, int ms) {
     ensure_cond_init();
     clock_gettime(g_dest_cond_clock, ts);
     ts->tv_sec += ms / 1000;
@@ -481,7 +481,7 @@ static void* dest_worker_main(void* arg) {
          * while the post-auth burst is still settling; wait 2 s interruptibly. */
         if (!immediate) {
             struct timespec dl;
-            deadline_after_ms(&dl, DEST_DEFER_START_MS);
+            dest_deadline_after_ms(&dl, DEST_DEFER_START_MS);
             while (!g_dest_shutdown && g_dest_gen == gen && !g_dest_start_pending) {
                 if (pthread_cond_timedwait(&g_dest_cond, &g_dest_lock, &dl) == ETIMEDOUT) break;
             }
@@ -500,7 +500,7 @@ static void* dest_worker_main(void* arg) {
             if (attempt + 1 >= DEST_START_MAX_ATTEMPTS) break;
 
             struct timespec dl;
-            deadline_after_ms(&dl, DEST_RETRY_DELAY_MS);
+            dest_deadline_after_ms(&dl, DEST_RETRY_DELAY_MS);
             pthread_mutex_lock(&g_dest_lock);
             while (!g_dest_shutdown && g_dest_gen == gen && !g_dest_start_pending) {
                 if (pthread_cond_timedwait(&g_dest_cond, &g_dest_lock, &dl) == ETIMEDOUT) break;
@@ -635,7 +635,7 @@ static void dest_shutdown(void) {
     pthread_cond_broadcast(&g_dest_cond);
     if (g_worker_started) {
         struct timespec dl;
-        deadline_after_ms(&dl, DEST_SHUTDOWN_WAIT_MS);
+        dest_deadline_after_ms(&dl, DEST_SHUTDOWN_WAIT_MS);
         while (!g_worker_exited) {
             if (pthread_cond_timedwait(&g_dest_cond, &g_dest_lock, &dl) == ETIMEDOUT) break;
         }

@@ -3,14 +3,16 @@
  * submenu screen 2500140 (cMOPTABOUTCARPLAY) with:
  *   1. Spatial Audio      (checkbox -> KEY_SPATIAL 1001, spatial=0|1, CMD_SPATIAL; external amp only)
  *   2. UpMix              (3-choice: Off | Normal | Intense -> KEY_UPMIX 1000, upmix=0..2, CMD_UPMIX; external amp only)
- *   3. CarPlay on Cluster (checkbox: On | Off -> KEY_ALTSCREEN 1002, altscreen=0|1, CMD_ALT_CFG)
+ *   3. Maps on Cluster   (MOST: Off | When navigating | Always on, key 1002; VC keeps On/Off)
  *   4. Position           (3-choice: Left | Center | Right -> KEY_ALT_LAYOUT 1004, alt_layout=0..2, CMD_ALT_CFG)
  *   5. Route Guidance     (checkbox: On | Off -> KEY_RGI_ENABLED 1005, rgi=0|1; unlocks rows 6..8)
  *   6. CarPlay Map Cards  (2-choice: Hide when guiding | Always show -> KEY_ALT_URL 1003, alt_url=0|1, CMD_ALT_CFG)
  *   7. Turn Preview       (3-choice: Always next turn | Straight arrow when far | Hidden -> KEY_RGI_FAR 1006, rgi_far=0|1|2)
  *   8. Preview Timing     (3-choice: Early | Medium | Late -> KEY_RGI_FAR_TIMING 1026, rgi_far_timing=0|1|2)
  *   8. Cockpit Turn Card  (2-choice: Always visible | Auto-hide when far -> KEY_RGI_VC 1007, rgi_vc=0|1)
- * Each row carries a native MMI Infoline hint shown on focus.
+ * Audio rows are omitted when Features.UPMIX is off. Card layout/policy rows
+ * are omitted on MOST clusters, which render their map without the VC cards.
+ * Each visible row carries a native MMI Infoline hint shown on focus.
  *
  * Stored in the stock HMI persistence (IStorageAccess, namespace 1009) and flushed
  * to flash on every write through FlushValuesDict.register().
@@ -22,6 +24,8 @@ package com.luka.carplay.connectivity;
 import com.luka.carplay.applinks.AppLinksManager;
 import com.luka.carplay.applinks.CarPlayPresetHandler;
 import com.luka.carplay.bus.CarplayBus;
+import com.luka.carplay.cluster.ClusterPlatform;
+import com.luka.carplay.core.Features;
 import com.luka.carplay.core.AltScreenModule;
 import com.luka.carplay.core.CarPlayApp;
 import com.luka.carplay.framework.Log;
@@ -144,8 +148,11 @@ public final class CarPlaySettingsUi {
     private static final int SPATIAL_DEFAULT = SPATIAL_ON;
 
     public static final int ALTSCREEN_OFF = 0;
-    public static final int ALTSCREEN_ON = 1;
-    public static final int ALTSCREEN_DEFAULT = ALTSCREEN_ON;
+    // Preserve the VC's persisted On=1 meaning: maps throughout CarPlay.
+    public static final int ALTSCREEN_ALWAYS = 1;
+    public static final int ALTSCREEN_WHEN_NAVIGATING = 2;
+    public static final int ALTSCREEN_ON = ALTSCREEN_ALWAYS;
+    public static final int ALTSCREEN_DEFAULT = ALTSCREEN_ALWAYS;
 
     public static final int ALT_URL_MAP_WHEN_RGI = 0;
     public static final int ALT_URL_CARDS_ALWAYS = 1;
@@ -299,7 +306,7 @@ public final class CarPlaySettingsUi {
     private static final int INTERNAL_ID_SEC_TOUCHPAD     = 2509934;
     private static final int INTERNAL_ID_SEC_BUTTONS      = 2509935;
 
-    // HMIConnectivityEvoHigh string table slots 1500..1595 (text ids 2501500..2501595)
+    // HMIConnectivityEvoHigh string table slots 1500..1598 (text ids 2501500..2501598)
     public static final int TEXT_TITLE                  = 2501500;
     public static final int TEXT_SPATIAL                = 2501501;
     public static final int TEXT_SPATIAL_HINT           = 2501502;
@@ -395,8 +402,7 @@ public final class CarPlaySettingsUi {
     public static final int TEXT_ALT_SCALE_STANDARD           = 2501592;
     public static final int TEXT_ALT_SCALE_BALANCED           = 2501593;
     public static final int TEXT_ALT_SCALE_COMPACT            = 2501594;
-    public static final int TEXT_ALT_SCALE_HINT               = 2501595;
-    private static final int TEXT_LAST                        = TEXT_ALT_SCALE_HINT;
+    public static final int TEXT_ALT_SCALE_HINT               = 2501598;
 
     /* Rows and choices in ConsoleKeyCarPlay.KEY_* / ACTION_* order; Off shares the UpMix text. */
     private static final int[] KEY_LABEL_TEXTS = new int[]{
@@ -404,6 +410,11 @@ public final class CarPlaySettingsUi {
     private static final int[] KEY_ACTION_TEXTS = new int[]{
         TEXT_UPMIX_OFF, TEXT_KEY_ACTION_HOME, TEXT_KEY_ACTION_MAPS, TEXT_KEY_ACTION_MEDIA,
         TEXT_KEY_ACTION_NOWPLAYING, TEXT_KEY_ACTION_PHONE };
+
+    public static final int TEXT_ALTSCREEN_OFF          = 2501596;
+    public static final int TEXT_ALTSCREEN_NAVIGATING   = 2501597;
+    public static final int TEXT_ALTSCREEN_ALWAYS       = 2501598;
+    private static final int TEXT_LAST                        = TEXT_ALTSCREEN_ALWAYS;
 
     private static final String[] FALLBACK_TEXTS = new String[]{
         "CarPlay settings",
@@ -415,7 +426,7 @@ public final class CarPlaySettingsUi {
         "Intense",
         "Expand stereo audio into 5.1 surround sound",
         "Maps on Cluster",
-        "Show CarPlay maps on the instrument cluster",
+        "Choose when CarPlay maps appear on the instrument cluster",
         "Maneuver Cards Position",
         "Left",
         "Center",
@@ -501,7 +512,10 @@ public final class CarPlaySettingsUi {
         "Standard (1440x542)",
         "Medium (1792x672)",
         "Compact (1920x720)",
-        "Show more of the map in the cluster (next reconnect)"
+        "Show more of the map in the cluster (next reconnect)",
+        "Off",
+        "When navigating",
+        "Always on"
     };
 
     private static final int[] SUBMENU_BITMAPS = new int[]{39, 39, 39, 39};
@@ -605,7 +619,7 @@ public final class CarPlaySettingsUi {
      *  Neither can a unit whose hook was told to bypass: the rows would store values and send
      *  commands that change nothing in the sound. */
     public static boolean available() {
-        return amplifier > 3 && hookProcessesAudio();
+        return com.luka.carplay.core.Features.UPMIX && amplifier > 3 && hookProcessesAudio();
     }
 
     /** The shared runtime env file the installer writes; its AUDIO_AMP_MODE line drives the
@@ -733,7 +747,13 @@ public final class CarPlaySettingsUi {
     }
 
     public static boolean isAltScreenEnabled() {
-        return currentAltScreen == ALTSCREEN_ON;
+        return currentAltScreen != ALTSCREEN_OFF;
+    }
+
+    /** MOST map policy; legacy On keeps the VC-style always-on behavior. */
+    public static boolean isMostMapEnabled(boolean navigating) {
+        int mode = currentAltScreen;
+        return mode == ALTSCREEN_ALWAYS || (mode == ALTSCREEN_WHEN_NAVIGATING && navigating);
     }
 
     public static int getAltUrlMode() {
@@ -773,7 +793,7 @@ public final class CarPlaySettingsUi {
     }
 
     public static boolean isWirelessCarPlayEnabled() {
-        return currentWirelessCarPlay != 0;
+        return Features.WIRELESS && currentWirelessCarPlay != 0;
     }
 
     public static boolean isWirelessCarPlayLoaded() {
@@ -785,7 +805,7 @@ public final class CarPlaySettingsUi {
     }
 
     public static boolean isWifiInternetEnabled() {
-        return currentWifiInternet != 0;
+        return Features.WIRELESS && currentWifiInternet != 0;
     }
 
     /** The action of a console key (ConsoleKeyCarPlay.KEY_* -> ACTION_*). */
@@ -833,7 +853,7 @@ public final class CarPlaySettingsUi {
     /** Send active AltScreen enable, URL policy, card placement, map view, and scale mode to the C hook. */
     public static boolean sendAltConfigToHook() {
         byte[] payload = new byte[]{
-            (byte) currentAltScreen,
+            (byte) (isAltScreenEnabled() ? 1 : 0),
             (byte) currentAltUrl,
             (byte) currentAltLayout,
             (byte) currentAltMapView,
@@ -921,7 +941,7 @@ public final class CarPlaySettingsUi {
             }
             currentLevel = read();
             currentSpatial = readSpatial();
-            currentAltScreen = readBounded(KEY_ALTSCREEN, ALTSCREEN_DEFAULT, 0, 1);
+            currentAltScreen = readBounded(KEY_ALTSCREEN, ALTSCREEN_DEFAULT, ALTSCREEN_OFF, ALTSCREEN_WHEN_NAVIGATING);
             currentAltUrl = readBounded(KEY_ALT_URL, ALT_URL_DEFAULT, 0, 1);
             currentAltLayout = readBounded(KEY_ALT_LAYOUT, ALT_LAYOUT_DEFAULT, 0, 2);
             currentAltMapView = readBounded(KEY_ALT_MAP_VIEW, ALT_MAP_VIEW_DEFAULT, 0, 1);
@@ -1031,10 +1051,11 @@ public final class CarPlaySettingsUi {
         Log.i(TAG, "selected spatial " + enable + (sent ? "" : " (queued for next hook connect)"));
     }
 
-    /** The user toggled CarPlay on Cluster (0=Off, 1=On). */
+    /** Persisted map mode: 0=Off, 1=Always on (legacy On), 2=When navigating. */
     public static void selectAltScreen(int enable) {
-        if (enable != ALTSCREEN_OFF && enable != ALTSCREEN_ON) return;
+        if (enable < ALTSCREEN_OFF || enable > ALTSCREEN_WHEN_NAVIGATING) return;
         currentAltScreen = enable;
+        showAltScreen(enable);
         storeKey(KEY_ALTSCREEN, enable);
         syncMenuEnabledStates();
         boolean sent = sendAltConfigToHook();
@@ -1214,8 +1235,8 @@ public final class CarPlaySettingsUi {
 
     static void syncMenuEnabledStates() {
         try {
-            boolean wirelessOn = (currentWirelessCarPlay != 0);
-            boolean clusterOn = (currentAltScreen == ALTSCREEN_ON);
+            boolean wirelessOn = isWirelessCarPlayEnabled();
+            boolean clusterOn = isAltScreenEnabled();
             boolean rgiOn = (currentRgiEnabled == RGI_ENABLED_ON);
             MenuItemController wifiInetItem = wifiInternetMenuItem;
             if (wifiInetItem != null) wifiInetItem.setEnabled(wirelessOn);
@@ -1347,7 +1368,7 @@ public final class CarPlaySettingsUi {
                                         int altLayout, int rgiEnabled, int rgiFar) {
         return "spatial=" + spatial
              + "\nupmix=" + upmix
-             + "\naltscreen=" + altscreen
+             + "\naltscreen=" + (altscreen == ALTSCREEN_OFF ? 0 : 1)
              + "\nalt_url=" + altUrl
              + "\nalt_layout=" + altLayout
              + "\nrgi=" + rgiEnabled
@@ -1394,12 +1415,19 @@ public final class CarPlaySettingsUi {
         } catch (Throwable t) { /* UI mirror only */ }
     }
 
+    // MOST's displayed order is Off / When navigating / Always on. The stored
+    // values retain legacy On=1; the VC keeps its existing boolean model.
+    private static int mapModeToChoice(int mode) {
+        if (!ClusterPlatform.isMost(fw)) return mode == ALTSCREEN_OFF ? 0 : 1;
+        return mode == ALTSCREEN_OFF ? 0 : mode == ALTSCREEN_WHEN_NAVIGATING ? 1 : 2;
+    }
+
     public static void showAltScreen(int enable) {
         try {
-            int v = enable != 0 ? 1 : 0;
+            int v = enable >= ALTSCREEN_OFF && enable <= ALTSCREEN_WHEN_NAVIGATING ? enable : ALTSCREEN_DEFAULT;
             pendingAltScreen = v;
             ChoiceModel m = altScreenModel;
-            if (m != null) m.setValue(v);
+            if (m != null) m.setValue(mapModeToChoice(v));
         } catch (Throwable t) { /* UI mirror only */ }
     }
 
@@ -1610,13 +1638,16 @@ public final class CarPlaySettingsUi {
                 m.setChoiceListener(new DefaultChoiceListener() {
                     public void itemSelected(int id, int value, int unused, int terminal) {
                         try {
-                            int v = value != 0 ? 1 : 0;
-                            m.setValue(v);
-                            selectAltScreen(v);
+                            boolean most = ClusterPlatform.isMost(fw);
+                            if (value < 0 || value > (most ? 2 : 1)) return;
+                            int mode = value == 0 ? ALTSCREEN_OFF
+                                : most && value == 1 ? ALTSCREEN_WHEN_NAVIGATING : ALTSCREEN_ALWAYS;
+                            m.setValue(value);
+                            selectAltScreen(mode);
                         } catch (Throwable t) { /* never into the HMI thread */ }
                     }
                 });
-                m.setValue(pendingAltScreen);
+                m.setValue(mapModeToChoice(pendingAltScreen));
                 this.models[i] = m;
                 altScreenModel = m;
                 return;
@@ -2329,6 +2360,8 @@ public final class CarPlaySettingsUi {
             if (dyn != null) {
                 return dyn;
             }
+            if (id >= TEXT_ALTSCREEN_OFF && id <= TEXT_ALTSCREEN_ALWAYS)
+                return FALLBACK_TEXTS[id - TEXT_TITLE];
             String s = super.getText(id);
             if ((s == null || s.length() == 0) && id >= TEXT_TITLE && id <= TEXT_LAST) {
                 return FALLBACK_TEXTS[id - TEXT_TITLE];
@@ -2340,6 +2373,7 @@ public final class CarPlaySettingsUi {
             if (AppLinksSettingsMenu.hasDynamicText(id)) {
                 return 8;
             }
+            if (id >= TEXT_ALTSCREEN_OFF && id <= TEXT_ALTSCREEN_ALWAYS) return 8;
             int st = super.getTextStatus(id);
             if (st == 0 && id >= TEXT_TITLE && id <= TEXT_LAST) {
                 return 8;
@@ -2567,91 +2601,112 @@ public final class CarPlaySettingsUi {
                                             int terminal, AppLinksSettingsMenu nav) {
             int pos = 0;
 
-            // --- Section 1: Connection ---
-            menu.addWithPosition(createSectionHeaderItem(terminal, TEXT_SECTION_CONNECTION,
-                INTERNAL_ID_SEC_CONNECTION, false), pos++);
+            wifiInternetMenuItem = null;
+            if (Features.WIRELESS) {
+                // --- Section 1: Connection ---
+                menu.addWithPosition(createSectionHeaderItem(terminal, TEXT_SECTION_CONNECTION,
+                    INTERNAL_ID_SEC_CONNECTION, false), pos++);
 
-            MenuItemController wirelessItem = createCheckboxItem(terminal, MODEL_WIRELESS_CARPLAY,
-                TEXT_WIRELESS_CARPLAY, TEXT_WIRELESS_CARPLAY_HINT, INTERNAL_ID_WIRELESS_CARPLAY);
-            registerScreenView(screen, MODEL_WIRELESS_CARPLAY, wirelessItem);
-            menu.addWithPosition(wirelessItem, pos++);
+                MenuItemController wirelessItem = createCheckboxItem(terminal, MODEL_WIRELESS_CARPLAY,
+                    TEXT_WIRELESS_CARPLAY, TEXT_WIRELESS_CARPLAY_HINT, INTERNAL_ID_WIRELESS_CARPLAY);
+                registerScreenView(screen, MODEL_WIRELESS_CARPLAY, wirelessItem);
+                menu.addWithPosition(wirelessItem, pos++);
 
-            MenuItemController usbItem = createCheckboxItem(terminal, MODEL_USB_CARPLAY,
-                TEXT_USB_CARPLAY, TEXT_USB_CARPLAY_HINT, INTERNAL_ID_USB_CARPLAY);
-            registerScreenView(screen, MODEL_USB_CARPLAY, usbItem);
-            menu.addWithPosition(usbItem, pos++);
+                MenuItemController usbItem = createCheckboxItem(terminal, MODEL_USB_CARPLAY,
+                    TEXT_USB_CARPLAY, TEXT_USB_CARPLAY_HINT, INTERNAL_ID_USB_CARPLAY);
+                registerScreenView(screen, MODEL_USB_CARPLAY, usbItem);
+                menu.addWithPosition(usbItem, pos++);
 
-            MenuItemController wifiInternetItem = createCheckboxItem(terminal, MODEL_WIFI_INTERNET,
-                TEXT_WIFI_INTERNET, TEXT_WIFI_INTERNET_HINT, INTERNAL_ID_WIFI_INTERNET);
-            registerScreenView(screen, MODEL_WIFI_INTERNET, wifiInternetItem);
-            menu.addWithPosition(wifiInternetItem, pos++);
-            wifiInternetMenuItem = wifiInternetItem;
+                MenuItemController wifiInternetItem = createCheckboxItem(terminal, MODEL_WIFI_INTERNET,
+                    TEXT_WIFI_INTERNET, TEXT_WIFI_INTERNET_HINT, INTERNAL_ID_WIFI_INTERNET);
+                registerScreenView(screen, MODEL_WIFI_INTERNET, wifiInternetItem);
+                menu.addWithPosition(wifiInternetItem, pos++);
+                wifiInternetMenuItem = wifiInternetItem;
 
-            // --- Section 2: Audio ---
-            // Always retain the audio rows and their persisted values. Availability
-            // only controls native enabled state, never the screen's widget tree.
-            menu.addWithPosition(createSectionHeaderItem(terminal, TEXT_SECTION_AUDIO,
-                INTERNAL_ID_SEC_AUDIO, true), pos++);
+            }
 
-            boolean amp512 = isAmp512();
-            MenuItemController spatialItem = createCheckboxItem(terminal, MODEL_SPATIAL,
-                TEXT_SPATIAL, amp512 ? TEXT_SPATIAL_HINT_512 : TEXT_SPATIAL_HINT,
-                INTERNAL_ID_SPATIAL, amp512);
-            spatialItem.setEnabled(false);
-            registerScreenView(screen, MODEL_SPATIAL, spatialItem);
-            menu.addWithPosition(spatialItem, pos++);
-            spatialMenuItem = spatialItem;
+            // Disabled build features have no rows. Keep persisted models/values intact.
+            spatialMenuItem = null;
+            upmixMenuItem = null;
+            if (Features.UPMIX) {
+                menu.addWithPosition(createSectionHeaderItem(terminal, TEXT_SECTION_AUDIO,
+                    INTERNAL_ID_SEC_AUDIO, pos != 0), pos++);
+                boolean amp512 = isAmp512();
+                MenuItemController spatialItem = createCheckboxItem(terminal, MODEL_SPATIAL,
+                    TEXT_SPATIAL, amp512 ? TEXT_SPATIAL_HINT_512 : TEXT_SPATIAL_HINT,
+                    INTERNAL_ID_SPATIAL, amp512);
+                spatialItem.setEnabled(false);
+                registerScreenView(screen, MODEL_SPATIAL, spatialItem);
+                menu.addWithPosition(spatialItem, pos++);
+                spatialMenuItem = spatialItem;
 
-            MenuItemController upmixItem = createComboItem(terminal, MODEL_UPMIX,
-                TEXT_UPMIX, new int[]{TEXT_UPMIX_OFF, TEXT_UPMIX_NORMAL, TEXT_UPMIX_INTENSE},
-                amp512 ? TEXT_UPMIX_HINT_512 : TEXT_UPMIX_HINT, INTERNAL_ID_UPMIX);
-            upmixItem.setEnabled(false);
-            registerScreenView(screen, MODEL_UPMIX, upmixItem);
-            menu.addWithPosition(upmixItem, pos++);
-            upmixMenuItem = upmixItem;
+                MenuItemController upmixItem = createComboItem(terminal, MODEL_UPMIX,
+                    TEXT_UPMIX, new int[]{TEXT_UPMIX_OFF, TEXT_UPMIX_NORMAL, TEXT_UPMIX_INTENSE},
+                    amp512 ? TEXT_UPMIX_HINT_512 : TEXT_UPMIX_HINT, INTERNAL_ID_UPMIX);
+                upmixItem.setEnabled(false);
+                registerScreenView(screen, MODEL_UPMIX, upmixItem);
+                menu.addWithPosition(upmixItem, pos++);
+                upmixMenuItem = upmixItem;
+            }
 
             // --- Section 3: Cluster & Navigation ---
             menu.addWithPosition(createSectionHeaderItem(terminal, TEXT_SECTION_CLUSTER,
-                INTERNAL_ID_SEC_CLUSTER, true), pos++);
+                INTERNAL_ID_SEC_CLUSTER, pos != 0), pos++);
 
-            MenuItemController altScreenItem = createCheckboxItem(terminal, MODEL_ALTSCREEN,
-                TEXT_ALTSCREEN, TEXT_ALTSCREEN_HINT, INTERNAL_ID_ALTSCREEN);
+            boolean showMapCards = !ClusterPlatform.isMost(this.getFramework());
+            // MOST: explicit map policy. Keep the VC's existing On/Off control.
+            MenuItemController altScreenItem = showMapCards
+                ? createCheckboxItem(terminal, MODEL_ALTSCREEN,
+                    TEXT_ALTSCREEN, TEXT_ALTSCREEN_HINT, INTERNAL_ID_ALTSCREEN)
+                : createComboItem(terminal, MODEL_ALTSCREEN, TEXT_ALTSCREEN,
+                    new int[]{TEXT_ALTSCREEN_OFF, TEXT_ALTSCREEN_NAVIGATING, TEXT_ALTSCREEN_ALWAYS},
+                    TEXT_ALTSCREEN_HINT, INTERNAL_ID_ALTSCREEN);
             registerScreenView(screen, MODEL_ALTSCREEN, altScreenItem);
             menu.addWithPosition(altScreenItem, pos++);
 
-            MenuItemController altLayoutItem = createComboItem(terminal, MODEL_ALT_LAYOUT,
-                TEXT_ALT_LAYOUT, new int[]{TEXT_ALT_LAYOUT_LEFT, TEXT_ALT_LAYOUT_CENTER, TEXT_ALT_LAYOUT_RIGHT},
-                TEXT_ALT_LAYOUT_HINT, INTERNAL_ID_ALT_LAYOUT);
-            registerScreenView(screen, MODEL_ALT_LAYOUT, altLayoutItem);
-            menu.addWithPosition(altLayoutItem, pos++);
-            altLayoutMenuItem = altLayoutItem;
+            altLayoutMenuItem = null;
+            if (showMapCards) {
+                // Row 4: Maneuver Cards Position (Left | Center | Right)
+                MenuItemController altLayoutItem = createComboItem(terminal, MODEL_ALT_LAYOUT,
+                    TEXT_ALT_LAYOUT, new int[]{TEXT_ALT_LAYOUT_LEFT, TEXT_ALT_LAYOUT_CENTER, TEXT_ALT_LAYOUT_RIGHT},
+                    TEXT_ALT_LAYOUT_HINT, INTERNAL_ID_ALT_LAYOUT);
+                registerScreenView(screen, MODEL_ALT_LAYOUT, altLayoutItem);
+                menu.addWithPosition(altLayoutItem, pos++);
+                altLayoutMenuItem = altLayoutItem;
+            }
 
-            MenuItemController altMapViewItem = createComboItem(terminal, MODEL_ALT_MAP_VIEW,
-                TEXT_ALT_MAP_VIEW, new int[]{TEXT_ALT_MAP_VIEW_COMPLEMENTARY, TEXT_ALT_MAP_VIEW_SYNCHRONIZED},
-                TEXT_ALT_MAP_VIEW_HINT, INTERNAL_ID_ALT_MAP_VIEW);
-            registerScreenView(screen, MODEL_ALT_MAP_VIEW, altMapViewItem);
-            menu.addWithPosition(altMapViewItem, pos++);
-            altMapViewMenuItem = altMapViewItem;
+            if (showMapCards) {
+                MenuItemController altMapViewItem = createComboItem(terminal, MODEL_ALT_MAP_VIEW,
+                    TEXT_ALT_MAP_VIEW, new int[]{TEXT_ALT_MAP_VIEW_COMPLEMENTARY, TEXT_ALT_MAP_VIEW_SYNCHRONIZED},
+                    TEXT_ALT_MAP_VIEW_HINT, INTERNAL_ID_ALT_MAP_VIEW);
+                registerScreenView(screen, MODEL_ALT_MAP_VIEW, altMapViewItem);
+                menu.addWithPosition(altMapViewItem, pos++);
+                altMapViewMenuItem = altMapViewItem;
 
-            MenuItemController altScaleItem = createComboItem(terminal, MODEL_ALT_SCALE,
-                TEXT_ALT_SCALE, new int[]{
-                    TEXT_ALT_SCALE_STANDARD, TEXT_ALT_SCALE_BALANCED, TEXT_ALT_SCALE_COMPACT
-                }, TEXT_ALT_SCALE_HINT, INTERNAL_ID_ALT_SCALE);
-            registerScreenView(screen, MODEL_ALT_SCALE, altScaleItem);
-            menu.addWithPosition(altScaleItem, pos++);
-            altScaleMenuItem = altScaleItem;
+                MenuItemController altScaleItem = createComboItem(terminal, MODEL_ALT_SCALE,
+                    TEXT_ALT_SCALE, new int[]{
+                        TEXT_ALT_SCALE_STANDARD, TEXT_ALT_SCALE_BALANCED, TEXT_ALT_SCALE_COMPACT
+                    }, TEXT_ALT_SCALE_HINT, INTERNAL_ID_ALT_SCALE);
+                registerScreenView(screen, MODEL_ALT_SCALE, altScaleItem);
+                menu.addWithPosition(altScaleItem, pos++);
+                altScaleMenuItem = altScaleItem;
+            }
 
             MenuItemController rgiEnabledItem = createCheckboxItem(terminal, MODEL_RGI_ENABLED,
                 TEXT_RGI_ENABLED, TEXT_RGI_ENABLED_HINT, INTERNAL_ID_RGI_ENABLED);
             registerScreenView(screen, MODEL_RGI_ENABLED, rgiEnabledItem);
             menu.addWithPosition(rgiEnabledItem, pos++);
 
-            MenuItemController altUrlItem = createComboItem(terminal, MODEL_ALT_URL,
-                TEXT_ALT_URL, new int[]{TEXT_ALT_URL_MAP_WHEN_RGI, TEXT_ALT_URL_CARDS_ALWAYS},
-                TEXT_ALT_URL_HINT, INTERNAL_ID_ALT_URL);
-            registerScreenView(screen, MODEL_ALT_URL, altUrlItem);
-            menu.addWithPosition(altUrlItem, pos++);
-            altUrlMenuItem = altUrlItem;
+            altUrlMenuItem = null;
+            if (showMapCards) {
+                // Row 6: Map Cards during Guidance (Hidden | Shown)
+                MenuItemController altUrlItem = createComboItem(terminal, MODEL_ALT_URL,
+                    TEXT_ALT_URL, new int[]{TEXT_ALT_URL_MAP_WHEN_RGI, TEXT_ALT_URL_CARDS_ALWAYS},
+                    TEXT_ALT_URL_HINT, INTERNAL_ID_ALT_URL);
+                registerScreenView(screen, MODEL_ALT_URL, altUrlItem);
+                menu.addWithPosition(altUrlItem, pos++);
+                altUrlMenuItem = altUrlItem;
+            }
 
             MenuItemController rgiFarItem = createComboItem(terminal, MODEL_RGI_FAR,
                 TEXT_RGI_FAR, new int[]{TEXT_RGI_FAR_NEXT, TEXT_RGI_FAR_STRAIGHT,

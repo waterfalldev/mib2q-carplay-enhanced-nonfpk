@@ -83,6 +83,21 @@ if [ "${CARPLAY_DIO_OWNER_MODE:-}" = wireless ]; then
     [ -n "${CP_WIRELESS_APAC:-}" ] && export AUDIO_SPATIAL_CODEC_LIB="$CP_WIRELESS_APAC"
 fi
 [ -r "$HOOK_LIB" ] || startup_fail
+# Native cluster altScreen (stream 111).
+export ALTSCREEN_HANDLE_ALT=1
+export ALTSCREEN_ADVERT_DISPLAYS=1
+
+# Video decode feed tuning (hook module "decoder_optimize"; reversed facts in
+# dio_asm_to_c/_legacy_attempt/libairplay-mhi2q/reversed/04_video_decoder_optimization.md).
+# The hook automatically reduces the decode-feed and present queues from 4 to 2
+# after verifying the stock libairplay and both patch signatures.
+# Optional thread priority, read natively by stock libairplay
+# (OmxVideoImpl::initialize); default 17.
+# export SCREEN_RECEIVER_THREAD_PRIO=32
+
+# Upstream's vehicle/phone data over iAP2 (IAP2_VEHICLE_*, IAP2_PHONE_BATTERY) and its 5.1 / upmix
+# audio (AUDIO_*) are not shipped in this fork: the hook is built with HOOK_PHONE_DATA=0 and
+# HOOK_AUDIO=0 (scripts/build_hook_common.sh), so neither module exists to read them.
 
 echo "[startup] exec dio_manager pid=$DIO_PID monitor=$MONITOR_PID" >> "$WLOG"
 export LD_PRELOAD="$HOOK_LIB"

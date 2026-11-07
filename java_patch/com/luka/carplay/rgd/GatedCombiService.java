@@ -41,6 +41,7 @@ public class GatedCombiService implements CombiBAPServiceNavi {
     private static long bit(int id) { return 1L << id; }
     private long allowed() {
         return (blockRouteGuidance ? 0L : ROUTE)
+            | (com.luka.carplay.cluster.ClusterPlatform.isMost() ? bit(39) : 0L)
             | (blockCurrentPositionInfo ? 0L : POSITION)
             | (blockMapOverlay ? 0L : MAP_OVERLAY);
     }
@@ -57,6 +58,7 @@ public class GatedCombiService implements CombiBAPServiceNavi {
      * hide only when CarPlay Maps owns the cluster (Maps on Cluster = ON), so stock Audi
      * map keeps its scale bar whenever Maps on Cluster = OFF. Altitude stays visible. */
     public synchronized void setMapOverlayBlocked(boolean active) {
+        active = active && !com.luka.carplay.cluster.ClusterPlatform.leavesContextsToStock();
         if (retired || blockMapOverlay == active) return;
         blockMapOverlay = active;
         pending |= known & MAP_OVERLAY;
@@ -106,7 +108,7 @@ public class GatedCombiService implements CombiBAPServiceNavi {
             catch (Throwable t) { replayFailure(45, t); }
         }
         long work = pending & allowed();
-        long syncWork = (work & SYNC) == 0L ? 0L : known & SYNC;
+        long syncWork = (work & SYNC) == 0L ? 0L : known & SYNC & allowed();
         work |= syncWork;
         boolean syncFailed = false;
         for (int i = 0; i < ORDER.length; i++) {
