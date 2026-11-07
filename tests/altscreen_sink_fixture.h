@@ -184,7 +184,10 @@ static void *spurious_wakes(void *unused) {
 
 static void wait_recycled(unsigned count) {
     struct timespec end;
-    _AbsTimeoutMs(&end, 1000);
+    /* gpu_cond is a default condition, on the wall clock; _AbsTimeoutMs is the sink's
+     * monotonic clock off macOS. */
+    clock_gettime(CLOCK_REALTIME, &end);
+    end.tv_sec += 1;
     pthread_mutex_lock(&gpu_lock);
     while (recycled < count)
         assert(pthread_cond_timedwait(&gpu_cond, &gpu_lock, &end) != ETIMEDOUT);
@@ -281,7 +284,7 @@ static OMX_ERRORTYPE get_param(OMX_HANDLETYPE h, OMX_INDEXTYPE idx, OMX_PTR data
         return OMX_ErrorNone;
     }
     DecoderOrderParam *p = data;
-    assert((unsigned)idx == 0x7f100008 && p->nSize == 20 && p->nVersion.nVersion == 0x101);
+    assert((unsigned)idx == 0x7f100008 && p->nSize == 20 && p->nVersion == 0x101);
     if (++order_calls == order_fail_at)
         return OMX_ErrorHardware;
     p->vendorWord = 77;

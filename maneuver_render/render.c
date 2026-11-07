@@ -1,7 +1,8 @@
 /*
  * OpenGL rendering -- single-FBO painter's algorithm architecture.
  *
- * 2 mask FBOs (flat 2D, no lighting):
+ * 2 mask FBOs per set (flat 2D, no lighting); set 0 is the current maneuver, set 1 the
+ * next one during a push (FBO_ROAD_NEXT, FBO_ROUTE_NEXT):
  *   FBO_ROAD  -- combined road: white outline drawn first, grey fill on top
  *               (painter's algorithm -- fill overwrites interior, border remains)
  *   FBO_ROUTE -- blue active route
@@ -35,7 +36,6 @@
 #include "maneuver.h"
 #include "visible_area.h"
 #include "lane_panel.h"
-#include "kdk_annotation.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -153,20 +153,8 @@ static void mat4_lookAt(float *m,
 static GLuint g_program = 0;
 static GLuint g_flat_program = 0, g_shadow_program = 0;
 enum { PASS_LIT = 0, PASS_FLAT = 1, PASS_SHADOW = 2 };
-static int g_active_pass = PASS_FLAT;
-static int g_lit_tried = 0, g_shadow_tried = 0, g_fxaa_tried = 0, g_cutout_tried = 0;
-static int g_flag_tried = 0;
-enum {
-    WARMUP_LIT = 0,
-    WARMUP_SHADOW,
-    WARMUP_FBOS,
-    WARMUP_FXAA,
-    WARMUP_CUTOUT,
-    WARMUP_FLAG_ATLAS,
-    WARMUP_DONE
-};
-static int g_warmup_stage = WARMUP_LIT;
-static GLint g_flat_attr_pos = -1, g_flat_attr_uv = -1;
+static int g_active_pass = PASS_LIT;
+static GLint g_flat_attr_pos = -1, g_flat_attr_uv = -1, g_flat_attr_color = -1;
 static GLint g_flat_mvp = -1, g_flat_zbias = -1, g_flat_mode = -1;
 static GLint g_flat_color = -1, g_flat_tex = -1, g_flat_alpha = -1, g_flat_entry_fade = -1;
 static float g_flat_entry_value[4];
@@ -181,7 +169,9 @@ static GLint g_cutout_rect = -1, g_cutout_feather = -1, g_cutout_opacity = -1;
 static GLint  g_attr_pos   = -1;
 static GLint  g_attr_norm  = -1;
 static GLint g_attr_progress=-1, g_uni_progress=-1;
+static void mask_batch_flush(void);
 void render_set_mask_direction_fade(float x,float y,float dx,float dy,float span) {
+    mask_batch_flush();                         /* the batch so far keeps its own fade */
     g_flat_entry_value[0]=dx;
     g_flat_entry_value[1]=dy;
     g_flat_entry_value[2]=-(x*dx+y*dy);
@@ -224,11 +214,17 @@ float render_frame_step(void) { return g_frame_step; }
 static int g_raised = 1;
 static int g_fb_w = 640, g_fb_h = 400;
 static int g_win_w = 640, g_win_h = 400;  /* actual window buffer size (pre-SSAA) */
+/* presentation window + content rectangle (render_set_output); 0 = fill g_win. */
+static int g_out_win_w = 0, g_out_win_h = 0, g_out_x = 0, g_out_y = 0, g_out_w = 0, g_out_h = 0;
+static int g_out_opaque = 0;
+/* the platform's framebuffer size (the 328x181 layout).  On an opaque MOST output
+ * Pass 1 renders at the output's content size instead, so Pass 2 resolves the supersampled
+ * frame exactly 2:1 into it, as on a Virtual Cockpit.  A size whose render targets could
+ * not be allocated is refused and not retried. */
+static int g_base_w = 0, g_base_h = 0;
+static int g_refused_w = 0, g_refused_h = 0;
 float g_3d_offset_adjust = -0.10f;  /* extra Y offset in 3D mode (tuned) */
 static float g_z_bias = 0.0f;
-
-/* Mask cache dirty flag */
-static int g_masks_dirty = 1;
 
 /* Camera pan offset (maneuver space) -- shifts entire scene to follow arrow */
 static float g_cam_pan_x = 0.0f;
@@ -267,12 +263,35 @@ static float g_mvp_ortho_2d[16];   /* pure orthographic for mask rendering */
  * Multi-FBO system
  * ================================================================ */
 
-enum { FBO_ROAD = 0, FBO_ROUTE = 1, FBO_COUNT = 2 };
+/* The transition masks come in two sets of road + route.  Set 0 holds the current maneuver;
+ * set 1 holds the next one while a push crossfades between them.  A set is painted once
+ * after an invalidation and then only composited, so a push does not clear and repaint
+ * one shared pair twice a frame.  A set is ROAD + 2 * set, ROUTE + 2 * set. */
+enum { FBO_ROAD = 0, FBO_ROUTE = 1, FBO_ROAD_NEXT = 2, FBO_ROUTE_NEXT = 3, FBO_COUNT = 4 };
+#define MASK_SETS 2
 static GLuint g_fbos[FBO_COUNT];
 static GLuint g_fbo_texs[FBO_COUNT];
 static int g_fbo_w = 0, g_fbo_h = 0;
 static GLint g_default_fbo = 0;  /* saved at init -- may not be 0 on macOS */
-static int g_route_mask_ready = 0;
+static int g_next_used;   /* next masks requested in this frame */
+static int g_next_shared; /* allocation failed: repaint the current pair for both maneuvers */
+static int g_mask_set;                           /* set painted and composited */
+static int g_set_dirty[MASK_SETS] = { 1, 1 };    /* to be painted before its next composite */
+static int g_set_road[MASK_SETS];                /* painted a road mask since invalidated */
+static int g_set_route[MASK_SETS];               /* painted a route mask since invalidated */
+static int g_mask_skip;          /* between begin/end_mask of a clean set: replay, no GPU work */
+static int g_mask_hold;          /* the selected set paints in a later frame: render_hold_mask_set */
+static unsigned g_mask_paints;   /* mask clears (painted layers), for the pacing log */
+
+static void invalidate_mask_set(int set) {
+    g_set_dirty[set] = 1;
+    g_set_road[set] = g_set_route[set] = 0;
+}
+
+static void invalidate_mask_sets(void) {
+    int i;
+    for (i = 0; i < MASK_SETS; i++) invalidate_mask_set(i);
+}
 
 /* Supersample FBO — render above window resolution, blit down with GL_LINEAR.
  * QNX uses 1.6x (= 8/5).  The floor comes from the transition masks, which are
@@ -290,7 +309,12 @@ static int g_route_mask_ready = 0;
 #define SSAA_SCALE 1.6f  /* QNX: explicit 1.6x supersample */
 #endif
 #endif
-#define FXAA_ENABLED 1 /* FXAA on both platforms */
+/* An opaque MOST output (KVS_Most, 457x252 on the MU1329 non-VC cluster) renders at its
+ * content size with no supersampling: FXAA alone smooths the edges, and pass 2 is a 1:1
+ * copy.  The masks keep MASK_MIN_SCALE density from the content size, not the frame's:
+ * below ~1.51 the arrow shows dark notches (see SSAA_SCALE). */
+#define MOST_RENDER_SCALE 1.0f
+#define MASK_MIN_SCALE    1.6f
 static GLuint g_ss_fbo = 0;
 static GLuint g_ss_tex = 0;
 static GLuint g_ss_depth = 0;
@@ -303,11 +327,9 @@ static GLuint g_fxaa_prog = 0;
 static GLint  g_fxaa_attr_pos = -1;
 static GLint  g_fxaa_uni_tex = -1;
 static GLint  g_fxaa_uni_rcp = -1;  /* 1/width, 1/height */
-#ifdef PLATFORM_QNX
-static GLuint g_kdk_annot_tex = 0;  /* 100x1 GL_NEAREST KDK-V1|1-0 ECC strip */
-#endif
 static float g_mask_half_w = 1.6f;
 static float g_mask_half_h = 1.0f;
+static int   g_lit_static_dirty = 1; /* constant lit-program uniforms (light colours, mask scale) need uploading */
 
 
 static const material_preset_t k_material_presets[RENDER_MAT_COUNT] = {
@@ -470,16 +492,19 @@ static const char *k_frag_src_body =
 static const char *k_flat_vert_src =
     "attribute vec3 a_pos;\n"
     "attribute vec3 a_normal;\n"
+    "attribute vec4 a_color;\n"
     "uniform mat4 u_mvp;\n"
     "uniform float u_z_bias;\n"
     "uniform float u_mode;\n"
     "varying vec3 v_world_pos;\n"
     "varying vec2 v_uv;\n"
+    "varying vec4 v_color;\n"
     "void main() {\n"
     "  if (u_mode > 0.5 && u_mode < 1.5) gl_Position=vec4(a_pos.xy,0.0,1.0);\n"
     "  else { gl_Position=u_mvp*vec4(a_pos,1.0); gl_Position.z-=u_z_bias; }\n"
     "  v_world_pos=a_pos;\n"
     "  v_uv=a_normal.xy;\n"
+    "  v_color=a_color;\n"
     "}\n";
 static const char *k_flat_frag_body =
     "uniform float u_mode;\n"
@@ -489,6 +514,7 @@ static const char *k_flat_frag_body =
     "uniform sampler2D u_tex;\n"
     "varying vec3 v_world_pos;\n"
     "varying vec2 v_uv;\n"
+    "varying vec4 v_color;\n"
     "void main() {\n"
     "  if (u_mode > 0.5 && u_mode < 1.5) {\n"
     "    gl_FragColor=texture2D(u_tex,v_world_pos.xy*0.5+0.5); return;\n"
@@ -497,7 +523,7 @@ static const char *k_flat_frag_body =
     "    gl_FragColor=texture2D(u_tex,v_uv);\n"
     "    gl_FragColor.a*=u_global_alpha; return;\n"
     "  }\n"
-    "  gl_FragColor=u_color;\n"
+    "  gl_FragColor=u_mode > 4.5 ? v_color : u_color;\n"
     "  if (u_entry_fade.w > 0.0)\n"
     "    gl_FragColor.a*=smoothstep(0.0,1.0,(dot(v_world_pos.xz,u_entry_fade.xy)+u_entry_fade.z)*u_entry_fade.w);\n"
     "}\n";
@@ -570,7 +596,7 @@ void vb_route_v(float x,float y,float z,float nx,float ny,float nz,float progres
 }
 
 /* Push a quad as 2 triangles with flat normal */
-void vb_quad(float x0, float y0, float z0,
+static void vb_quad(float x0, float y0, float z0,
                     float x1, float y1, float z1,
                     float x2, float y2, float z2,
                     float x3, float y3, float z3,
@@ -596,15 +622,7 @@ static void apply_material(const material_preset_t *preset,
                 preset->fx[2], preset->fx[3]);
 }
 
-static int ensure_lit_program(void);
-static int ensure_shadow_program(void);
-static int ensure_render_targets(void);
-static int ensure_fxaa(void);
-static int ensure_cutout_program(void);
-static int ensure_flag_atlas(void);
-
 static void use_lit_program(void) {
-    if (!ensure_lit_program()) return;
     glUseProgram(g_program);
     g_active_pass=PASS_LIT;
     glUniform1f(g_uni_tex_mode,0.0f);
@@ -613,7 +631,6 @@ static void use_lit_program(void) {
 }
 
 static void use_flat_program(float mode) {
-    if (!g_flat_program) return;
     glUseProgram(g_flat_program);
     g_active_pass=PASS_FLAT;
     glUniform1f(g_flat_mode,mode);
@@ -622,8 +639,7 @@ static void use_flat_program(float mode) {
     glUniform1i(g_flat_tex,0);
 }
 
-static int use_shadow_program(float mode) {
-    if (!ensure_shadow_program()) return 0;
+static void use_shadow_program(float mode) {
     glUseProgram(g_shadow_program);
     g_active_pass=PASS_SHADOW;
     glUniform1f(g_shadow_mode,mode);
@@ -632,15 +648,65 @@ static int use_shadow_program(float mode) {
     glUniform2f(g_shadow_mask_scale,0.5f/g_mask_half_w,0.5f/g_mask_half_h);
     glUniform3fv(g_shadow_light,1,g_light_vector);
     glUniform1i(g_shadow_tex,0);
-    return 1;
+}
+
+/* Mask painting batches its primitives: one draw per mask layer (and per fade change) instead
+ * of one per primitive, each vertex carrying its colour (flat mode 5).  Masks draw without
+ * blending or depth test, so the order inside the draw is the painter's order the separate
+ * draws had.  A new maneuver's masks were ~360 draws on average, 1118 for a roundabout, and
+ * took ~200 ms on the car (logs rel01).  The depth bias still steps once per primitive, as the
+ * composite that follows reads it; the batch draws at its first primitive's bias. */
+#define MASK_BATCH_VERTS 16384
+static float g_mask_batch[MASK_BATCH_VERTS * 7];  /* position xyz, colour rgba */
+static int g_mask_batch_count;
+static int g_mask_batching;                       /* between begin_mask and end_mask, painting */
+static float g_mask_batch_bias;
+
+static void mask_batch_flush(void) {
+    if (!g_mask_batch_count) return;
+    glUniform1f(g_flat_mode, 5.0f);
+    glUniform1f(g_flat_zbias, g_mask_batch_bias);
+    /* Every enabled array points into the batch: GL may read all of them up to the count. */
+    glVertexAttribPointer(g_flat_attr_pos, 3, GL_FLOAT, GL_FALSE, 28, g_mask_batch);
+    glVertexAttribPointer(g_flat_attr_uv, 3, GL_FLOAT, GL_FALSE, 28, g_mask_batch + 3);
+    glVertexAttribPointer(g_flat_attr_color, 4, GL_FLOAT, GL_FALSE, 28, g_mask_batch + 3);
+    glEnableVertexAttribArray(g_flat_attr_pos);
+    glEnableVertexAttribArray(g_flat_attr_uv);
+    glEnableVertexAttribArray(g_flat_attr_color);
+    glDrawArrays(GL_TRIANGLES, 0, g_mask_batch_count);
+    glDisableVertexAttribArray(g_flat_attr_color);
+    glUniform1f(g_flat_mode, 3.0f);
+    g_mask_batch_count = 0;
+}
+
+static void mask_batch_add(float r, float g, float b, float a) {
+    int i;
+    if (g_mask_batch_count + g_vcount > MASK_BATCH_VERTS) mask_batch_flush();
+    if (!g_mask_batch_count) g_mask_batch_bias = g_z_bias;
+    for (i = 0; i < g_vcount; ++i) {
+        float *v = g_mask_batch + (g_mask_batch_count + i) * 7;
+        v[0] = g_vbuf[i * 6];
+        v[1] = g_vbuf[i * 6 + 1];
+        v[2] = g_vbuf[i * 6 + 2];
+        v[3] = r; v[4] = g; v[5] = b; v[6] = a;
+    }
+    g_mask_batch_count += g_vcount;
+    g_z_bias += Z_BIAS_STEP;                    /* as its own draw would */
 }
 
 void vb_flush(float r, float g, float b, float a) {
     const material_preset_t *preset;
 
     if (g_vcount == 0) return;
+    if (g_active_pass==PASS_FLAT && g_mask_skip) {
+        g_z_bias+=Z_BIAS_STEP;                  /* as the draw below would */
+        return;
+    }
+    if (g_active_pass==PASS_FLAT && g_mask_batching) {
+        mask_batch_add(r, g, b, a);
+        return;
+    }
     if (g_active_pass==PASS_FLAT) {
-        if (!g_flat_program) return;
         glUniform4f(g_flat_color,r,g,b,a);
         glUniform1f(g_flat_zbias,g_z_bias);
         g_z_bias+=Z_BIAS_STEP;
@@ -651,7 +717,6 @@ void vb_flush(float r, float g, float b, float a) {
         glDrawArrays(GL_TRIANGLES,0,g_vcount);
         return;
     }
-    if (!g_program) return;
     preset = material_preset(g_active_material);
     apply_material(preset, r, g, b, a);
     glUniform1f(g_uni_zbias, g_z_bias);
@@ -679,7 +744,7 @@ void vb_flush(float r, float g, float b, float a) {
 void render_contact_shadow(const float *verts,int count,float alpha,float thickness) {
     int drawn=0;
     if(count<=0 || alpha<=0)return;
-    if(!use_shadow_program(10.0f))return;
+    use_shadow_program(10.0f);
     glUniform1f(g_shadow_thickness,thickness);
     glUniform1f(g_shadow_opacity,alpha);
     glUniform1f(g_shadow_zbias,g_z_bias);
@@ -784,17 +849,18 @@ static int build_program(void) {
     g_uni_tex      = glGetUniformLocation(g_program, "u_tex");
     g_uni_mask_scale = glGetUniformLocation(g_program, "u_mask_scale");
     g_uni_global_alpha = glGetUniformLocation(g_program, "u_global_alpha");
+    g_lit_static_dirty = 1;
     return 0;
 }
 
 static GLuint build_pass_program(const char *name,const char *vertex_body,
                                  const char *fragment_body) {
-    static const char *const attrs[] = { "a_pos", "a_normal" };
+    static const char *const attrs[] = { "a_pos", "a_normal", "a_color" };
     char vertex[4096],fragment[8192],tag[64];
     snprintf(vertex,sizeof(vertex),"%s%s%s",SHADER_HEADER,SHADER_PRECISION,vertex_body);
     snprintf(fragment,sizeof(fragment),"%s%s%s",SHADER_HEADER,SHADER_PRECISION,fragment_body);
-    snprintf(tag,sizeof(tag),"maneuver:%s:a_pos,a_normal",name);
-    return link_program_cached(tag,vertex,fragment,attrs,2);
+    snprintf(tag,sizeof(tag),"maneuver:%s:a_pos,a_normal,a_color",name);
+    return link_program_cached(tag,vertex,fragment,attrs,3);
 }
 
 static int build_flat_program(void) {
@@ -802,6 +868,7 @@ static int build_flat_program(void) {
     if(!g_flat_program)return -1;
     g_flat_attr_pos=glGetAttribLocation(g_flat_program,"a_pos");
     g_flat_attr_uv=glGetAttribLocation(g_flat_program,"a_normal");
+    g_flat_attr_color=glGetAttribLocation(g_flat_program,"a_color");   /* -1: masks draw unbatched */
     g_flat_mvp=glGetUniformLocation(g_flat_program,"u_mvp");
     g_flat_zbias=glGetUniformLocation(g_flat_program,"u_z_bias");
     g_flat_mode=glGetUniformLocation(g_flat_program,"u_mode");
@@ -958,22 +1025,31 @@ static int build_fxaa_program(void) {
  * Multi-FBO management
  * ================================================================ */
 
-static void fbos_init(int w, int h) {
-    int i;
-    int alloc_w = (int)ceilf((float)w * g_mask_half_h);
-    int alloc_h = (int)ceilf((float)h * g_mask_half_h);
+/* Mask FBO extent for a framebuffer dimension: the transition envelope, never smaller. */
+static int mask_extent(int n) {
+    int alloc = (int)ceilf((float)n * g_mask_half_h);
+    return alloc < n ? n : alloc;
+}
 
-    if (alloc_w < w) alloc_w = w;
-    if (alloc_h < h) alloc_h = h;
-    g_fbo_w = alloc_w;
-    g_fbo_h = alloc_h;
+static int mask_count(void) {
+    return g_fbos[FBO_ROAD_NEXT] ? FBO_COUNT : FBO_ROAD_NEXT;
+}
 
-    /* Masks draw flat 2D with depth off (begin_mask), so they get no depth
-     * buffer: at 2267x1251 each, its clear alone was 2x2.8 Mpx per re-render. */
-    glGenTextures(FBO_COUNT, g_fbo_texs);
-    glGenFramebuffers(FBO_COUNT, g_fbos);
+static void free_mask_pair(int set) {
+    GLuint *fbos = &g_fbos[2 * set], *texs = &g_fbo_texs[2 * set];
+    glDeleteFramebuffers(2, fbos);
+    glDeleteTextures(2, texs);
+    fbos[0] = fbos[1] = texs[0] = texs[1] = 0;
+    invalidate_mask_set(set);
+}
 
-    for (i = 0; i < FBO_COUNT; i++) {
+/* A layer is cleared by fbo_bind before painting and sampled only after painting. */
+static int allocate_mask_pair(int set) {
+    int first = 2 * set, i;
+    glGenTextures(2, &g_fbo_texs[first]);
+    glGenFramebuffers(2, &g_fbos[first]);
+    for (i = first; i < first + 2; i++) {
+        if (!g_fbos[i] || !g_fbo_texs[i]) goto failed;
         glBindTexture(GL_TEXTURE_2D, g_fbo_texs[i]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_fbo_w, g_fbo_h, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -987,46 +1063,43 @@ static void fbos_init(int w, int h) {
                                GL_TEXTURE_2D, g_fbo_texs[i], 0);
 
         GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        if (status != GL_FRAMEBUFFER_COMPLETE)
-            fprintf(stderr, "render: FBO[%d] incomplete (0x%x)\n", i, status);
-
-        /* Make initial contents deterministic even if a given mask is never rendered. */
-        glViewport(0, 0, g_fbo_w, g_fbo_h);
-        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+        if (glGetError() != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE)
+            goto failed;
     }
-
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
-    g_route_mask_ready = 0;
-    fprintf(stderr, "render: %d FBOs init %dx%d (mask half extents %.2f x %.2f)\n",
-            FBO_COUNT, g_fbo_w, g_fbo_h, g_mask_half_w, g_mask_half_h);
+    return 0;
+
+failed:
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
+    free_mask_pair(set);
+    fprintf(stderr, "render: cannot allocate mask pair %d at %dx%d\n", set, g_fbo_w, g_fbo_h);
+    return -1;
+}
+
+static int fbos_init(int w, int h) {
+    g_fbo_w = mask_extent(w);
+    g_fbo_h = mask_extent(h);
+    invalidate_mask_sets();
+    return allocate_mask_pair(0);
 }
 
 static void fbos_shutdown(void) {
-    if (g_fbos[0]) { glDeleteFramebuffers(FBO_COUNT, g_fbos); memset(g_fbos, 0, sizeof(g_fbos)); }
-    if (g_fbo_texs[0]) { glDeleteTextures(FBO_COUNT, g_fbo_texs); memset(g_fbo_texs, 0, sizeof(g_fbo_texs)); }
+    free_mask_pair(0);
+    if (g_fbos[FBO_ROAD_NEXT]) free_mask_pair(1);
+    g_next_shared = g_next_used = 0;
     g_fbo_w = g_fbo_h = 0;
-    g_route_mask_ready = 0;
 }
 
-
 static void fbos_resize(int w, int h) {
-    if (!g_fbos[0]) return;
-    int alloc_w = (int)ceilf((float)w * g_mask_half_h);
-    int alloc_h = (int)ceilf((float)h * g_mask_half_h);
-
-    if (alloc_w < w) alloc_w = w;
-    if (alloc_h < h) alloc_h = h;
-    if (alloc_w == g_fbo_w && alloc_h == g_fbo_h) return;
+    if (g_fbos[0] && mask_extent(w) == g_fbo_w && mask_extent(h) == g_fbo_h) return;
     fbos_shutdown();
     fbos_init(w, h);
-    g_masks_dirty = 1;
 }
 
 /* Bind a specific FBO, clear it, set flat overwrite mode */
 static void fbo_bind(int idx) {
-    ensure_render_targets();
     glBindFramebuffer(GL_FRAMEBUFFER, g_fbos[idx]);
     glViewport(0, 0, g_fbo_w, g_fbo_h);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1051,92 +1124,77 @@ static void update_mask_config(int fb_width, int fb_height) {
     if (required_x / aspect > g_mask_half_h)
         g_mask_half_h = required_x / aspect;
     g_mask_half_w = g_mask_half_h * aspect;
+
+    /* Pure 2D orthographic MVP for mask rendering.
+     * Same top-down view as ortho mode but with no perspective blend. */
+    {
+        float proj[16], view[16];
+        mat4_ortho(proj, -g_mask_half_w, g_mask_half_w,
+                   -g_mask_half_h, g_mask_half_h, 0.1f, 20.0f);
+        mat4_zero(view);
+        view[0]  =  1.0f;   /* x -> x */
+        view[9]  =  1.0f;   /* z -> y_screen */
+        view[13] =  0.0f;
+        view[6]  =  1.0f;   /* y -> z_depth */
+        view[14] = -5.0f;   /* push into view */
+        view[15] =  1.0f;
+        mat4_mul(g_mvp_ortho_2d, proj, view);
+    }
+    g_lit_static_dirty = 1;
 }
 
 /* ================================================================
- * Lazy program & offscreen render-target initializers
+ * Public API
  * ================================================================ */
 
-static int ensure_lit_program(void) {
-    if (g_program) return 1;
-    if (g_lit_tried) return 0;
-    g_lit_tried = 1;
-    if (build_program() < 0) {
-        fprintf(stderr, "render: lazy lit program build failed\n");
-        return 0;
+int render_init(int fb_width, int fb_height) {
+    if (build_program() < 0) return -1;
+    if (build_flat_program() < 0 || build_shadow_program() < 0 ||
+        build_cutout_program() < 0) {
+        render_shutdown();
+        return -1;
     }
-    glUseProgram(g_program);
-    g_active_pass = PASS_LIT;
-    glUniform1i(g_uni_tex, 0);
-    glUniform1f(g_uni_tex_mode, 0.0f);
-    glUniform1f(g_uni_global_alpha, g_global_alpha);
-    glUniform4f(g_uni_progress, 0, 0, 0, 0);
-    return 1;
-}
 
-static int ensure_shadow_program(void) {
-    if (g_shadow_program) return 1;
-    if (g_shadow_tried) return 0;
-    g_shadow_tried = 1;
-    if (build_shadow_program() < 0) {
-        fprintf(stderr, "render: lazy shadow program build failed\n");
-        return 0;
-    }
-    return 1;
-}
+    g_fb_w = fb_width;
+    g_fb_h = fb_height;
+    update_mask_config(fb_width, fb_height);
 
-static int ensure_cutout_program(void) {
-    if (g_cutout_program) return 1;
-    if (g_cutout_tried) return 0;
-    g_cutout_tried = 1;
-    if (build_cutout_program() < 0) {
-        fprintf(stderr, "render: lazy cutout program build failed\n");
-        return 0;
-    }
-    return 1;
-}
+    glViewport(0, 0, fb_width, fb_height);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDisable(GL_DITHER);
+    /* No MSAA: an FXAA post-process smooths the edges. */
+    glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-static int ensure_render_targets(void) {
-    if (g_ss_fbo && g_fbos[0]) return 1;
-    if (!g_ss_fbo) {
-        glGenTextures(1, &g_ss_tex);
-        glBindTexture(GL_TEXTURE_2D, g_ss_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_ss_w, g_ss_h, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glGenRenderbuffers(1, &g_ss_depth);
-        glBindRenderbuffer(GL_RENDERBUFFER, g_ss_depth);
-        glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_FBO, g_ss_w, g_ss_h);
-        glGenFramebuffers(1, &g_ss_fbo);
-        glBindFramebuffer(GL_FRAMEBUFFER, g_ss_fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, g_ss_tex, 0);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
-                                  GL_RENDERBUFFER, g_ss_depth);
-        glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
-        glBindRenderbuffer(GL_RENDERBUFFER, 0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        fprintf(stderr, "render: SSAA %dx%d -> %dx%d\n", g_ss_w, g_ss_h, g_win_w, g_win_h);
-    }
-    if (!g_fbos[0]) {
-        fbos_init(g_fb_w, g_fb_h);
-        g_masks_dirty = 1;
-    }
+    /* Save default framebuffer -- may not be 0 on macOS with MSAA */
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &g_default_fbo);
+
+    /* Supersample FBO (SSAA_SCALE); g_fb_w/g_fb_h are overridden to its size
+     * below so the entire pipeline renders at that resolution. */
+    g_ss_w = (int)(fb_width * SSAA_SCALE + 0.5f);
+    g_ss_h = (int)(fb_height * SSAA_SCALE + 0.5f);
+    glGenTextures(1, &g_ss_tex);
+    glBindTexture(GL_TEXTURE_2D, g_ss_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_ss_w, g_ss_h, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glGenRenderbuffers(1, &g_ss_depth);
+    glBindRenderbuffer(GL_RENDERBUFFER, g_ss_depth);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_FBO, g_ss_w, g_ss_h);
+    glGenFramebuffers(1, &g_ss_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_ss_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, g_ss_tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT,
+                              GL_RENDERBUFFER, g_ss_depth);
     glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
-    glViewport(0, 0, g_win_w, g_win_h);
-    return 1;
-}
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    fprintf(stderr, "render: SSAA %dx%d -> %dx%d\n", g_ss_w, g_ss_h, fb_width, fb_height);
 
-static int ensure_fxaa(void) {
-#if FXAA_ENABLED
-    if (g_fxaa_prog && g_fxaa_fbo) return 1;
-    if (g_fxaa_tried) return 0;
-    g_fxaa_tried = 1;
-    if (build_fxaa_program() < 0) {
-        fprintf(stderr, "render: FXAA init failed, continuing without\n");
-        return 0;
-    }
+    /* FXAA intermediate FBO (same resolution as SSAA) */
     glGenTextures(1, &g_fxaa_tex);
     glBindTexture(GL_TEXTURE_2D, g_fxaa_tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_ss_w, g_ss_h, 0,
@@ -1149,139 +1207,92 @@ static int ensure_fxaa(void) {
                            GL_TEXTURE_2D, g_fxaa_tex, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
     glBindTexture(GL_TEXTURE_2D, 0);
-    fprintf(stderr, "render: FXAA FBO %dx%d tex=%u fbo=%u attr=%d\n",
-            g_ss_w, g_ss_h, g_fxaa_tex, g_fxaa_fbo, g_fxaa_attr_pos);
-    return 1;
-#else
+
+    if (build_fxaa_program() < 0) {
+        fprintf(stderr, "render: FXAA init failed, continuing without\n");
+        if (g_fxaa_fbo) { glDeleteFramebuffers(1, &g_fxaa_fbo); g_fxaa_fbo = 0; }
+        if (g_fxaa_tex) { glDeleteTextures(1, &g_fxaa_tex); g_fxaa_tex = 0; }
+    } else {
+        fprintf(stderr, "render: FXAA FBO %dx%d tex=%u fbo=%u attr=%d\n",
+                g_ss_w, g_ss_h, g_fxaa_tex, g_fxaa_fbo, g_fxaa_attr_pos);
+    }
+
+    /* Save actual window size for final blit, then override to the supersampled size for the pipeline */
+    g_win_w = fb_width;
+    g_win_h = fb_height;
+    g_base_w = fb_width;
+    g_base_h = fb_height;
+    g_fb_w = g_ss_w;
+    g_fb_h = g_ss_h;
+
+    if (fbos_init(g_fb_w, g_fb_h) < 0) return -1;
+
+    /* Init tex_mode off */
+    use_lit_program();
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, g_fbo_texs[0]);
+    glUniform1i(g_uni_tex, 0);
+
+    fprintf(stderr, "render: init multi-layer %dx%d (default fbo=%d)\n",
+            fb_width, fb_height, (int)g_default_fbo);
     return 0;
-#endif
 }
 
-/* ================================================================
- * Public API
- * ================================================================ */
+/* every render target is complete and nothing failed since resize_targets drained
+ * the GL error queue (an out-of-memory allocation reports GL_OUT_OF_MEMORY there). */
+static int targets_complete(void) {
+    GLuint fbos[2 + FBO_COUNT];
+    int n = 0, ok = 1, i;
+    fbos[n++] = g_ss_fbo;
+    if (g_fxaa_prog) fbos[n++] = g_fxaa_fbo;
+    for (i = 0; i < mask_count(); i++) fbos[n++] = g_fbos[i];
+    for (i = 0; i < n; i++) {
+        if (!fbos[i]) { ok = 0; continue; }
+        glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) ok = 0;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
+    for (i = 0; i < 16; i++) {
+        if (glGetError() == GL_NO_ERROR) break;
+        ok = 0;
+    }
+    return ok;
+}
 
-int render_init(int fb_width, int fb_height) {
-    /* Only the tiny flat blit shader is required at startup (needed for the
-     * initial transparent clear frame + QNX 100x1 KDK Follow=0 annotation).
-     * Heavy 3D/shadow/FXAA/cutout shaders, offscreen FBOs and flag_atlas are
-     * warmed up lazily one step per idle tick, or on-demand if a maneuver
-     * arrives before warmup reaches them. */
-    if (build_flat_program() < 0) {
-        render_shutdown();
+/* Offscreen bytes at the current size: SSAA colour + depth16, FXAA colour, masks. */
+static double targets_mb(void) {
+    double ss = (double)g_ss_w * g_ss_h, masks = (double)g_fbo_w * g_fbo_h * mask_count();
+    return (ss * 6.0 + ss * 4.0 + masks * 4.0) / (1024.0 * 1024.0);
+}
+
+/* Resize every render target for a framebuffer of fb_width x fb_height (pre-SSAA): the
+ * frame at scale, the masks at mask_scale around the same content.
+ * Returns 0 when all of them are complete at that size. */
+static int resize_targets(int fb_width, int fb_height, float scale, float mask_scale) {
+    GLint max_tex = 0, max_rb = 0;
+    int limit, i, mask_w, mask_h;
+
+    g_win_w = fb_width;
+    g_win_h = fb_height;
+    g_ss_w = (int)(fb_width * scale + 0.5f);
+    g_ss_h = (int)(fb_height * scale + 0.5f);
+    g_fb_w = g_ss_w;
+    g_fb_h = g_ss_h;
+    mask_w = (int)(fb_width * mask_scale + 0.5f);
+    mask_h = (int)(fb_height * mask_scale + 0.5f);
+
+    /* refuse, before allocating anything, a size the GL cannot hold (the masks are
+     * several times the frame).  An unreported limit is not a refusal. */
+    update_mask_config(g_fb_w, g_fb_h);
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &max_rb);
+    limit = max_tex < max_rb ? max_tex : max_rb;
+    if (limit > 0 && (mask_extent(mask_w) > limit || mask_extent(mask_h) > limit)) {
+        fprintf(stderr, "render: %dx%d needs %dx%d masks, over the GL limit %d\n",
+                fb_width, fb_height, mask_extent(mask_w), mask_extent(mask_h), limit);
         return -1;
     }
-
-    g_win_w = fb_width;
-    g_win_h = fb_height;
-    g_ss_w = (int)(fb_width * SSAA_SCALE + 0.5f);
-    g_ss_h = (int)(fb_height * SSAA_SCALE + 0.5f);
-    g_fb_w = g_ss_w;
-    g_fb_h = g_ss_h;
-    update_mask_config(fb_width, fb_height);
-
-    glViewport(0, 0, fb_width, fb_height);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LEQUAL);
-    glDisable(GL_DITHER);
-    /* MSAA removed — replaced by FXAA post-process for better edge smoothing */
-    glEnable(GL_BLEND);
-    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-
-    /* Save default framebuffer -- may not be 0 on macOS with MSAA */
-    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &g_default_fbo);
-
-#ifdef PLATFORM_QNX
-    {
-        uint8_t annot_rgba[CR_KDK_ANNOT_WIDTH * 4];
-        cr_kdk_annotation_fill_rgba(annot_rgba);
-        glGenTextures(1, &g_kdk_annot_tex);
-        glBindTexture(GL_TEXTURE_2D, g_kdk_annot_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, CR_KDK_ANNOT_WIDTH, CR_KDK_ANNOT_HEIGHT, 0,
-                     GL_RGBA, GL_UNSIGNED_BYTE, annot_rgba);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    }
-#endif
-
-    g_warmup_stage = WARMUP_LIT;
-    use_flat_program(1.0f);
-
-    fprintf(stderr, "render: init minimal %dx%d (ssaa %dx%d, default fbo=%d)\n",
-            fb_width, fb_height, g_ss_w, g_ss_h, (int)g_default_fbo);
-    return 0;
-}
-
-int render_warmup_pending(void) {
-    return g_warmup_stage < WARMUP_DONE;
-}
-
-int render_warmup_step(void) {
-    while (g_warmup_stage < WARMUP_DONE) {
-        int stage = g_warmup_stage++;
-        struct timespec t0, t1;
-        const char *name = NULL;
-        clock_gettime(CLOCK_MONOTONIC, &t0);
-
-        switch (stage) {
-        case WARMUP_LIT:
-            if (g_program || g_lit_tried) continue;
-            name = "lit";
-            ensure_lit_program();
-            break;
-        case WARMUP_SHADOW:
-            if (g_shadow_program || g_shadow_tried) continue;
-            name = "shadow";
-            ensure_shadow_program();
-            break;
-        case WARMUP_FBOS:
-            if (g_ss_fbo && g_fbos[0]) continue;
-            name = "fbos";
-            ensure_render_targets();
-            break;
-        case WARMUP_FXAA:
-            if ((g_fxaa_prog && g_fxaa_fbo) || g_fxaa_tried) continue;
-            name = "fxaa";
-            ensure_fxaa();
-            break;
-        case WARMUP_CUTOUT:
-            if (g_cutout_program || g_cutout_tried) continue;
-            name = "cutout";
-            ensure_cutout_program();
-            break;
-        case WARMUP_FLAG_ATLAS:
-            if (g_flag_tried) continue;
-            name = "flag-atlas";
-            ensure_flag_atlas();
-            break;
-        default:
-            break;
-        }
-
-        if (name) {
-            clock_gettime(CLOCK_MONOTONIC, &t1);
-            long ms = (t1.tv_sec - t0.tv_sec) * 1000L
-                    + (t1.tv_nsec - t0.tv_nsec) / 1000000L;
-            fprintf(stderr, "render: warmup %s (%ld ms)\n", name, ms);
-            if (g_warmup_stage >= WARMUP_DONE)
-                fprintf(stderr, "render: background warmup complete\n");
-            return g_warmup_stage < WARMUP_DONE;
-        }
-    }
-    fprintf(stderr, "render: background warmup complete\n");
-    return 0;
-}
-
-void render_set_viewport(int fb_width, int fb_height) {
-    g_win_w = fb_width;
-    g_win_h = fb_height;
-    g_ss_w = (int)(fb_width * SSAA_SCALE + 0.5f);
-    g_ss_h = (int)(fb_height * SSAA_SCALE + 0.5f);
-    g_fb_w = g_ss_w;
-    g_fb_h = g_ss_h;
+    for (i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {}
 
     /* Resize SSAA texture + depth to match new supersample resolution */
     if (g_ss_tex) {
@@ -1295,21 +1306,70 @@ void render_set_viewport(int fb_width, int fb_height) {
         glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_FBO, g_ss_w, g_ss_h);
         glBindRenderbuffer(GL_RENDERBUFFER, 0);
     }
-#if FXAA_ENABLED
     if (g_fxaa_tex) {
         glBindTexture(GL_TEXTURE_2D, g_fxaa_tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_ss_w, g_ss_h, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glBindTexture(GL_TEXTURE_2D, 0);
     }
-#endif
 
-    update_mask_config(g_fb_w, g_fb_h);
     glViewport(0, 0, g_fb_w, g_fb_h);
-    fbos_resize(g_fb_w, g_fb_h);
+    fbos_resize(mask_w, mask_h);
+    return targets_complete() ? 0 : -1;
 }
 
-static void build_camera_mvp(float *mvp, float aspect, float pan_x, float pan_z,
+/* bring the render targets to the size the output wants: its content size on an
+ * opaque MOST output, else the platform framebuffer.  A size that fails falls back to the
+ * platform framebuffer and is refused from then on.  Returns 1 when the targets changed. */
+static int apply_render_size(void) {
+    int w = g_base_w, h = g_base_h;
+    int most = g_out_win_w > 0 && g_out_opaque;
+    int refused = most && g_out_w == g_refused_w && g_out_h == g_refused_h;
+    /* A refused content size equal to the platform framebuffer fell back to the platform
+     * scale (the only other targets at that size). */
+    int platform = !most || (refused && g_out_w == g_base_w && g_out_h == g_base_h);
+    float scale = platform ? SSAA_SCALE : MOST_RENDER_SCALE;
+    float mask_scale = !platform && scale < MASK_MIN_SCALE ? MASK_MIN_SCALE : scale;
+    if (most && !refused) {
+        w = g_out_w;
+        h = g_out_h;
+    }
+    if (w == g_win_w && h == g_win_h &&
+        g_ss_w == (int)(w * scale + 0.5f) && g_ss_h == (int)(h * scale + 0.5f)) return 0;
+    if (resize_targets(w, h, scale, mask_scale) == 0) {
+        fprintf(stderr, "render: rendering %dx%d (frame %dx%d, masks %dx%d, %.1f MB offscreen)\n",
+                g_win_w, g_win_h, g_ss_w, g_ss_h, g_fbo_w, g_fbo_h, targets_mb());
+        return 1;
+    }
+    if (w != g_base_w || h != g_base_h || scale != SSAA_SCALE) {
+        int same = w == g_base_w && h == g_base_h;
+        g_refused_w = w;
+        g_refused_h = h;
+        fprintf(stderr, "render: %dx%d render targets failed; falling back to %dx%d\n",
+                w, h, g_base_w, g_base_h);
+        if (resize_targets(g_base_w, g_base_h, same ? SSAA_SCALE : scale,
+                           same ? SSAA_SCALE : mask_scale) == 0) {
+            fprintf(stderr, "render: rendering %dx%d (frame %dx%d, masks %dx%d, %.1f MB offscreen)\n",
+                    g_win_w, g_win_h, g_ss_w, g_ss_h, g_fbo_w, g_fbo_h, targets_mb());
+            return 1;
+        }
+    }
+    fprintf(stderr, "render: %dx%d render targets incomplete\n", g_win_w, g_win_h);
+    return 1;
+}
+
+void render_set_viewport(int fb_width, int fb_height) {
+    g_base_w = fb_width;
+    g_base_h = fb_height;
+    apply_render_size();
+}
+
+void render_get_render_size(int *w, int *h) {
+    *w = g_win_w;
+    *h = g_win_h;
+}
+
+static void build_camera_mvp(float *mvp, float *eye_out, float aspect, float pan_x, float pan_z,
                               float rotation, float ts,float dolly) {
     float cam_cos = cosf(rotation);
     float cam_sin = sinf(rotation);
@@ -1324,6 +1384,7 @@ static void build_camera_mvp(float *mvp, float aspect, float pan_x, float pan_z,
         eye_z=ctr_z+(eye_z-ctr_z)*distance;
         eye_y=CAM_CTR_Y+(CAM_EYE_Y-CAM_CTR_Y)*distance;
     }
+    if(eye_out) { eye_out[0]=eye_x; eye_out[1]=eye_y; eye_out[2]=eye_z; }
 
     /* Compute both MVPs and lerp */
     float mvp_persp[16], mvp_ortho[16];
@@ -1372,9 +1433,8 @@ static void build_camera_mvp(float *mvp, float aspect, float pan_x, float pan_z,
         const float popup_cy = CR_POPUP_Y + CR_POPUP_H * 0.5f;     /* 103.5 */
         const float content_cy = content_h * 0.5f;                   /* 90 */
         const float full_offset = -(popup_cy - content_cy) / content_cy; /* -0.15 */
-        /* 2D: full offset (centers junction in popup crop).
-         * 3D: half offset (compromise — centers between junction and road top). */
-        /* 2D: full offset (-0.15). 3D: adjustable extra offset. */
+        /* 2D: full offset (-0.15, centers junction in popup crop).
+         * 3D: that plus the adjustable extra offset. */
         const float offset_y = full_offset + ts * g_3d_offset_adjust;
         int c;
         for (c = 0; c < 4; c++) {
@@ -1385,74 +1445,42 @@ static void build_camera_mvp(float *mvp, float aspect, float pan_x, float pan_z,
 }
 
 void render_get_layout_matrix(float out[16]) {
-    render_build_layout_matrix(out,(float)g_fb_w/g_fb_h);
-}
-
-void render_build_layout_matrix(float out[16],float aspect) {
-    if(out)build_camera_mvp(out,aspect,0,0,0,1,0);
+    if(out)build_camera_mvp(out,NULL,(float)g_fb_w/g_fb_h,0,0,0,1,0);
 }
 
 void render_build_framing_matrix(float out[16],float aspect,float dolly) {
-    if(out)build_camera_mvp(out,aspect,0,0,0,1,dolly);
+    if(out)build_camera_mvp(out,NULL,aspect,0,0,0,1,dolly);
+}
+
+static void uniform3(GLint location, const float v[3]) {
+    glUniform3f(location, v[0], v[1], v[2]);
 }
 
 static void sync_camera_uniforms(void) {
-    /* Animate g_persp_t toward target with ease-in-out */
-    {
-        float target = (float)g_perspective;
-        float diff = target - g_persp_t;
-        if (fabsf(diff) < 0.001f) {
-            g_persp_t = target;
-        } else {
-            g_persp_t += (diff > 0 ? 1.0f : -1.0f) * PERSP_ANIM_SPEED * g_frame_step;
-            if ((diff > 0 && g_persp_t > target) ||
-                (diff < 0 && g_persp_t < target))
-                g_persp_t = target;
-        }
-    }
-
     /* Quintic ease-in-out (smootherstep) */
     float t = g_persp_t;
     float ts = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
-
-    float cam_cos=cosf(g_cam_rot), cam_sin=sinf(g_cam_rot);
-    float eye_x=g_cam_pan_x+cam_cos*CAM_EYE_X-cam_sin*CAM_EYE_Z;
-    float eye_z=g_cam_pan_z+cam_sin*CAM_EYE_X+cam_cos*CAM_EYE_Z;
-    float eye_y=CAM_EYE_Y;
-    if(g_content_offset.current.w!=0) {
-        float distance=1+g_content_offset.current.w;
-        float ctr_x=g_cam_pan_x+cam_cos*CAM_CTR_X-cam_sin*CAM_CTR_Z;
-        float ctr_z=g_cam_pan_z+cam_sin*CAM_CTR_X+cam_cos*CAM_CTR_Z;
-        eye_x=ctr_x+(eye_x-ctr_x)*distance;eye_z=ctr_z+(eye_z-ctr_z)*distance;
-        eye_y=CAM_CTR_Y+(CAM_EYE_Y-CAM_CTR_Y)*distance;
-    }
-    build_camera_mvp(g_mvp_current,(float)g_fb_w/g_fb_h,
+    float eye[3];
+    build_camera_mvp(g_mvp_current,eye,(float)g_fb_w/g_fb_h,
                      g_cam_pan_x,g_cam_pan_z,g_cam_rot,ts,g_content_offset.current.w);
     for(int c=0;c<4;++c) {
         g_mvp_current[c*4]+=g_mvp_current[c*4+3]*2*g_content_offset.current.x/CR_DEFAULT_WIDTH;
         g_mvp_current[c*4+1]-=g_mvp_current[c*4+3]*2*g_content_offset.current.y/CR_DEFAULT_HEIGHT;
     }
 
-    /* Pure 2D orthographic MVP for mask rendering.
-     * Same top-down view as ortho mode but with no perspective blend. */
-    {
-        float proj[16], view[16];
-        mat4_ortho(proj, -g_mask_half_w, g_mask_half_w,
-                   -g_mask_half_h, g_mask_half_h, 0.1f, 20.0f);
-        mat4_zero(view);
-        view[0]  =  1.0f;   /* x -> x */
-        view[9]  =  1.0f;   /* z -> y_screen */
-        view[13] =  0.0f;
-        view[6]  =  1.0f;   /* y -> z_depth */
-        view[14] = -5.0f;   /* push into view */
-        view[15] =  1.0f;
-        mat4_mul(g_mvp_ortho_2d, proj, view);
-
+    if (g_lit_static_dirty) {
+        g_lit_static_dirty = 0;
+        uniform3(g_uni_light_key_color, k_lighting_state.key_color);
+        uniform3(g_uni_light_fill_color, k_lighting_state.fill_color);
+        uniform3(g_uni_light_sky_color, k_lighting_state.sky_color);
+        uniform3(g_uni_light_ground_color, k_lighting_state.ground_color);
+        uniform3(g_uni_light_spec_color, k_lighting_state.spec_color);
         /* mask_scale: maps world (x,z) -> mask UV (0..1).
          * UV = world_coord * scale + 0.5 */
-        if (g_program)
-            glUniform2f(g_uni_mask_scale, 0.5f / g_mask_half_w, 0.5f / g_mask_half_h);
+        glUniform2f(g_uni_mask_scale, 0.5f / g_mask_half_w, 0.5f / g_mask_half_h);
     }
+
+    glUniformMatrix4fv(g_uni_mvp, 1, GL_FALSE, g_mvp_current);
 
     /* World-stable showroom lighting tuned to stay readable during camera motion. */
     float light_cos = cosf(g_light_rot);
@@ -1466,99 +1494,38 @@ static void sync_camera_uniforms(void) {
     g_light_vector[0]=lx/ll;
     g_light_vector[1]=ly/ll;
     g_light_vector[2]=lz/ll;
+    glUniform3f(g_uni_light, lx/ll, ly/ll, lz/ll);
 
-    if (g_program) {
-        glUniformMatrix4fv(g_uni_mvp, 1, GL_FALSE, g_mvp_current);
-        glUniform3f(g_uni_light, lx/ll, ly/ll, lz/ll);
-        glUniform3f(g_uni_light_key_color,
-                    k_lighting_state.key_color[0],
-                    k_lighting_state.key_color[1],
-                    k_lighting_state.key_color[2]);
-        glUniform3f(g_uni_light_fill_color,
-                    k_lighting_state.fill_color[0],
-                    k_lighting_state.fill_color[1],
-                    k_lighting_state.fill_color[2]);
-        glUniform3f(g_uni_light_sky_color,
-                    k_lighting_state.sky_color[0],
-                    k_lighting_state.sky_color[1],
-                    k_lighting_state.sky_color[2]);
-        glUniform3f(g_uni_light_ground_color,
-                    k_lighting_state.ground_color[0],
-                    k_lighting_state.ground_color[1],
-                    k_lighting_state.ground_color[2]);
-        glUniform3f(g_uni_light_spec_color,
-                    k_lighting_state.spec_color[0],
-                    k_lighting_state.spec_color[1],
-                    k_lighting_state.spec_color[2]);
-
-        /* Camera eye position for specular/rim -- lerp between modes */
-        glUniform3f(g_uni_eye,
-                    eye_x * ts + 0.0f * (1.0f - ts),
-                    eye_y * ts + 5.0f * (1.0f - ts),
-                    eye_z * ts + 0.0f * (1.0f - ts));
-    }
+    /* Camera eye position for specular/rim -- lerp between modes */
+    glUniform3f(g_uni_eye,
+                eye[0] * ts + 0.0f * (1.0f - ts),
+                eye[1] * ts + 5.0f * (1.0f - ts),
+                eye[2] * ts + 0.0f * (1.0f - ts));
 
     g_z_bias = 0.0f;
 }
 
-#ifdef PLATFORM_QNX
-/* Stamp the 100x1 KDK-V1|1-0 (Follow=0) ECC strip at native 1:1 pixels in the
- * bottom row of the 328x181 GL framebuffer (top-down y=180, x=0..99). Drawn
- * with GL_NEAREST, blending and dithering disabled so DisplayManager blits
- * exact unmodified ECC bytes to LVDS2 (1000, 540). */
-static void stamp_kdk_annotation(void) {
-    if (!g_kdk_annot_tex || !g_flat_program ||
-        g_win_w < CR_KDK_ANNOT_WIDTH || g_win_h < CR_KDK_ANNOT_HEIGHT)
-        return;
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DITHER);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
-    use_flat_program(1.0f);
-    glViewport(0, 0, CR_KDK_ANNOT_WIDTH, CR_KDK_ANNOT_HEIGHT);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, g_kdk_annot_tex);
-    glUniform1i(g_flat_tex, 0);
-    vb_reset();
-    vb_v(-1, -1, 0, 0,0,1);
-    vb_v( 1, -1, 0, 0,0,1);
-    vb_v( 1,  1, 0, 0,0,1);
-    vb_v(-1, -1, 0, 0,0,1);
-    vb_v( 1,  1, 0, 0,0,1);
-    vb_v(-1,  1, 0, 0,0,1);
-    vb_flush(1, 1, 1, 1);
-    glEnable(GL_DITHER);
-    glViewport(0, 0, g_win_w, g_win_h);
-}
-#endif
-
-int render_lit_ready(void) {
-    return g_program != 0;
-}
-
-void render_clear_frame(void) {
-    double now = viewport_now();
-    g_persp_t = (float)g_perspective;
-    cr_rect_animate(&g_visible_area, now);
-    cr_rect_animate(&g_content_offset, now);
-    glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
-    glViewport(0, 0, g_win_w, g_win_h);
-    glDisable(GL_SCISSOR_TEST);
-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-#ifdef PLATFORM_QNX
-    stamp_kdk_annotation();
-#endif
-    glEnable(GL_DEPTH_TEST);
-    glEnable(GL_BLEND);
-}
-
 void render_begin_frame(void) {
     double now=viewport_now();
+    /* The 2D/3D blend steps once a frame; the camera syncs several times a frame. */
+    {
+        float target = (float)g_perspective;
+        float diff = target - g_persp_t;
+        if (fabsf(diff) < 0.001f) {
+            g_persp_t = target;
+        } else {
+            g_persp_t += (diff > 0 ? 1.0f : -1.0f) * PERSP_ANIM_SPEED * g_frame_step;
+            if ((diff > 0 && g_persp_t > target) ||
+                (diff < 0 && g_persp_t < target))
+                g_persp_t = target;
+        }
+    }
+    g_mask_skip = 0;                  /* a mask painting that never ended must not skip more */
+    g_next_used = 0;
+    g_mask_hold = 0;                  /* a hold lasts one frame at most */
     cr_rect_animate(&g_visible_area,now);
     cr_rect_animate(&g_content_offset,now);
-    ensure_render_targets();
-    /* Render into 2x supersample FBO */
+    /* Render into the supersample FBO */
     glBindFramebuffer(GL_FRAMEBUFFER, g_ss_fbo);
     glViewport(0, 0, g_ss_w, g_ss_h);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1570,13 +1537,9 @@ void render_begin_frame(void) {
 
 void render_set_global_alpha(float alpha) {
     g_global_alpha = alpha;
-    if (g_active_pass == PASS_LIT) {
-        if (g_program && g_uni_global_alpha >= 0) glUniform1f(g_uni_global_alpha, alpha);
-    } else if (g_active_pass == PASS_FLAT) {
-        if (g_flat_program && g_flat_alpha >= 0) glUniform1f(g_flat_alpha, alpha);
-    } else {
-        if (g_shadow_program && g_shadow_alpha >= 0) glUniform1f(g_shadow_alpha, alpha);
-    }
+    if(g_active_pass==PASS_LIT)glUniform1f(g_uni_global_alpha,alpha);
+    else if(g_active_pass==PASS_FLAT)glUniform1f(g_flat_alpha,alpha);
+    else glUniform1f(g_shadow_alpha,alpha);
 }
 
 float render_get_global_alpha(void) {
@@ -1599,14 +1562,10 @@ void render_set_content_framing(float x,float y,float dolly) {
     cr_rect_retarget(&g_content_offset,offset,viewport_now());
 }
 void render_reset_content_offset(void) {memset(&g_content_offset,0,sizeof(g_content_offset));}
-void render_get_content_framing(float *x,float *y,float *dolly) {
-    if(x)*x=g_content_offset.current.x;
-    if(y)*y=g_content_offset.current.y;
-    if(dolly)*dolly=g_content_offset.current.w;
-}
 
 void render_begin_overlay(cr_rect_t clip) {
     float identity[16]={0};
+    g_mask_skip = 0;                  /* overlays are never mask painting */
     identity[0]=identity[5]=identity[10]=identity[15]=1;
     use_flat_program(3.0f);
     render_set_mask_entry_fade(0,0);
@@ -1648,7 +1607,7 @@ void render_end_overlay(void) {
 }
 
 void render_overlay_cutout(cr_rect_t area,float fx,float fy,float alpha) {
-    if(alpha<=0 || area.w<=0 || area.h<=0 || !ensure_cutout_program())return;
+    if(alpha<=0 || area.w<=0 || area.h<=0 || !g_cutout_program)return;
     float xy[]={area.x-fx,area.y-fy, area.x+area.w+fx,area.y-fy, area.x+area.w+fx,area.y+area.h,
                 area.x-fx,area.y-fy, area.x+area.w+fx,area.y+area.h, area.x-fx,area.y+area.h};
     glBlendFuncSeparate(GL_ZERO,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE_MINUS_SRC_ALPHA);
@@ -1669,38 +1628,11 @@ void render_overlay_cutout(cr_rect_t area,float fx,float fy,float alpha) {
 /* Debug grid: draw colored checkerboard over the full 328x180 content area.
  * Each cell is labeled by position so you can see which cells are visible
  * in sidescreen vs popup modes on the VC.
- * Enable with: ./maneuver_render --grid   or   CR_DEBUG_GRID=1 ./maneuver_render */
+ * Enabled by building with -DCR_DEBUG_GRID (build_renderers.sh grid) or toggled
+ * by the debug command. */
 static int g_debug_grid = 0;
 
 void render_set_debug_grid(int on) { g_debug_grid = on; }
-int render_is_debug_grid(void) { return g_debug_grid; }
-
-static void debug_area(cr_rect_t r) {
-    float identity[16]={0}, rects[4][4];
-    int i;
-    identity[0]=identity[5]=identity[10]=identity[15]=1;
-    rects[0][0]=r.x;rects[0][1]=r.y;rects[0][2]=r.x+r.w;rects[0][3]=r.y+1;
-    rects[1][0]=r.x;rects[1][1]=r.y+r.h-1;rects[1][2]=r.x+r.w;rects[1][3]=r.y+r.h;
-    rects[2][0]=r.x;rects[2][1]=r.y;rects[2][2]=r.x+1;rects[2][3]=r.y+r.h;
-    rects[3][0]=r.x+r.w-1;rects[3][1]=r.y;rects[3][2]=r.x+r.w;rects[3][3]=r.y+r.h;
-    glDisable(GL_DEPTH_TEST);
-    use_flat_program(3.0f);
-    glUniformMatrix4fv(g_flat_mvp,1,GL_FALSE,identity);
-    for(i=0;i<4;++i) {
-        float x0=2*rects[i][0]/CR_DEFAULT_WIDTH-1,x1=2*rects[i][2]/CR_DEFAULT_WIDTH-1;
-        float y0=1-2*rects[i][1]/CR_DEFAULT_HEIGHT,y1=1-2*rects[i][3]/CR_DEFAULT_HEIGHT;
-        vb_reset();vb_quad(x0,y0,0,x1,y0,0,x1,y1,0,x0,y1,0,0,0,1);
-        vb_flush(1,.04f,.08f,1);
-    }
-    use_lit_program();
-    glEnable(GL_DEPTH_TEST);
-}
-
-void render_debug_visible_area(void) {debug_area(g_visible_area.current);}
-void render_debug_small_area(void) {
-    cr_rect_t small={CR_POPUP_X,CR_POPUP_Y,CR_POPUP_W,CR_POPUP_H};
-    debug_area(small);
-}
 
 void render_debug_grid(void) {
     if (!g_debug_grid) return;
@@ -1774,13 +1706,18 @@ void render_sync_camera(void) {
 
 void render_end_frame(void) {
     static const float quad[] = { -1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1 };
-    int use_fxaa = (FXAA_ENABLED && g_fxaa_prog && g_fxaa_fbo);
+    /* The renderer switches back to set 0 even mid-push. Release only after
+     * a whole frame without set 1, and retry a failed allocation next push. */
+    if (!g_next_used) {
+        if (g_fbos[FBO_ROAD_NEXT]) free_mask_pair(1);
+        g_next_shared = 0;
+    } else if (g_next_shared) {
+        invalidate_mask_sets();
+    }
+    g_mask_skip = 0;                  /* pass 2's blit is a flat draw, never mask painting */
 
-    /* Pass 1: FXAA on SSAA FBO → FXAA FBO (same resolution, smoothed edges).
-     * If FXAA hasn't been compiled by background warmup yet, skip it cleanly
-     * and resolve directly from the 1.6x SSAA target without stalling. */
-#if FXAA_ENABLED
-    if (use_fxaa) {
+    /* Pass 1: FXAA on SSAA FBO → FXAA FBO (same resolution, smoothed edges) */
+    if (g_fxaa_prog) {
         glBindFramebuffer(GL_FRAMEBUFFER, g_fxaa_fbo);
         glViewport(0, 0, g_ss_w, g_ss_h);
         glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1797,18 +1734,26 @@ void render_end_frame(void) {
         glDrawArrays(GL_TRIANGLES, 0, 6);
         glDisableVertexAttribArray(g_fxaa_attr_pos);
     }
-#endif
 
-    /* Pass 2: Downsample (FXAA result when ready, else SSAA) → window */
+    /* Pass 2: Downsample the FXAA result (the SSAA frame if the FXAA program failed) → window.
+     * on a MOST KOMO stream the window is larger than the content; clear all
+     * of it (opaque black) and draw the content into its fitted rectangle. */
     glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
-    glViewport(0, 0, g_win_w, g_win_h);
-    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    if (g_out_win_w > 0) {
+        glViewport(0, 0, g_out_win_w, g_out_win_h);
+        glClearColor(0.0f, 0.0f, 0.0f, g_out_opaque ? 1.0f : 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        glViewport(g_out_x, g_out_y, g_out_w, g_out_h);
+    } else {
+        glViewport(0, 0, g_win_w, g_win_h);
+        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_BLEND);
     use_flat_program(1.0f);  /* fullscreen blit passthrough */
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, use_fxaa ? g_fxaa_tex : g_ss_tex);
+    glBindTexture(GL_TEXTURE_2D, g_fxaa_prog ? g_fxaa_tex : g_ss_tex);
     glUniform1i(g_flat_tex, 0);
     vb_reset();
     vb_v(-1, -1, 0, 0,0,1);
@@ -1818,12 +1763,84 @@ void render_end_frame(void) {
     vb_v( 1,  1, 0, 0,0,1);
     vb_v(-1,  1, 0, 0,0,1);
     vb_flush(1, 1, 1, 1);
-#ifdef PLATFORM_QNX
-    stamp_kdk_annotation();
-#endif
+    if (g_out_win_w > 0 && g_out_opaque) {
+        /* The MOST encoder streams the buffer as-is: make every pixel opaque. */
+        glViewport(0, 0, g_out_win_w, g_out_win_h);
+        glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
+        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    }
     glEnable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
-    if (g_program) use_lit_program();
+    use_lit_program();
+}
+
+int render_set_output(int win_w, int win_h, int x, int y, int w, int h, int opaque) {
+    if (win_w <= 0 || win_h <= 0 || w <= 0 || h <= 0) {
+        g_out_win_w = g_out_win_h = g_out_x = g_out_y = g_out_w = g_out_h = 0;
+        g_out_opaque = 0;
+        return apply_render_size();
+    }
+    g_out_win_w = win_w;
+    g_out_win_h = win_h;
+    g_out_x = x;
+    g_out_y = y;
+    g_out_w = w;
+    g_out_h = h;
+    g_out_opaque = opaque;
+    return apply_render_size();
+}
+
+int render_output_is_opaque(void) {
+    return g_out_win_w > 0 && g_out_opaque;
+}
+
+/* Output diagnostics: write the frame just drawn to the window (call before the swap) as a
+ * binary PPM, top row first.  Written in place: /tmp is procnto shared memory, no rename. */
+int render_capture_output(const char *path) {
+    static unsigned char *rgba = NULL, *ppm = NULL;
+    static size_t rgba_cap = 0, ppm_cap = 0;
+    int w = g_out_win_w > 0 ? g_out_win_w : g_win_w;
+    int h = g_out_win_w > 0 ? g_out_win_h : g_win_h;
+    char header[32];
+    int header_len, row, col, ok;
+    size_t need_rgba, need_ppm;
+    FILE *f;
+
+    if (w <= 0 || h <= 0) return -1;
+    header_len = snprintf(header, sizeof(header), "P6\n%d %d\n255\n", w, h);
+    need_rgba = (size_t)w * (size_t)h * 4;
+    need_ppm = (size_t)header_len + (size_t)w * (size_t)h * 3;
+    if (need_rgba > rgba_cap) {
+        unsigned char *grown = (unsigned char *)realloc(rgba, need_rgba);
+        if (!grown) return -1;
+        rgba = grown;
+        rgba_cap = need_rgba;
+    }
+    if (need_ppm > ppm_cap) {
+        unsigned char *grown = (unsigned char *)realloc(ppm, need_ppm);
+        if (!grown) return -1;
+        ppm = grown;
+        ppm_cap = need_ppm;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
+    glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    memcpy(ppm, header, (size_t)header_len);
+    for (row = 0; row < h; row++) {
+        const unsigned char *src = rgba + (size_t)(h - 1 - row) * (size_t)w * 4;   /* GL: bottom row first */
+        unsigned char *dst = ppm + header_len + (size_t)row * (size_t)w * 3;
+        for (col = 0; col < w; col++) {
+            dst[col * 3 + 0] = src[col * 4 + 0];
+            dst[col * 3 + 1] = src[col * 4 + 1];
+            dst[col * 3 + 2] = src[col * 4 + 2];
+        }
+    }
+    f = fopen(path, "wb");
+    if (!f) return -1;
+    ok = fwrite(ppm, 1, need_ppm, f) == need_ppm;
+    if (fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
 }
 
 void render_set_perspective(int enabled) {
@@ -1842,9 +1859,6 @@ void render_set_camera_pan(float x, float y) {
     g_cam_pan_x = x;
     g_cam_pan_z = y;  /* maneuver y -> 3D z */
 }
-void render_get_camera_pose(float *x,float *y,float *rotation) {
-    *x=g_cam_pan_x;*y=g_cam_pan_z;*rotation=g_cam_rot;
-}
 
 void render_set_camera_rotation(float angle_rad) {
     g_cam_rot = angle_rad;
@@ -1859,12 +1873,28 @@ void render_set_material(render_material_t material) {
 }
 
 void render_invalidate_masks(void) {
-    g_masks_dirty = 1;
-    g_route_mask_ready = 0;
+    invalidate_mask_sets();
+}
+
+void render_invalidate_next_masks(void) {
+    invalidate_mask_set(1);
 }
 
 int render_masks_dirty(void) {
-    return g_masks_dirty;
+    return g_set_dirty[0];
+}
+
+void render_select_mask_set(int set) {
+    g_mask_set = set == 1 ? 1 : 0;
+    g_mask_hold = 0;
+}
+
+void render_hold_mask_set(void) {
+    g_mask_hold = 1;
+}
+
+unsigned render_mask_paint_count(void) {
+    return g_mask_paints;
 }
 
 /* ================================================================
@@ -1873,33 +1903,6 @@ int render_masks_dirty(void) {
 
 static GLuint g_flag_tex = 0;
 static int g_flag_frame_count = 0;
-static const char *g_flag_primary_path = NULL;
-static const char *g_flag_fallback_path = NULL;
-static int g_flag_req_w = 0, g_flag_req_h = 0, g_flag_req_count = 0;
-
-void render_set_flag_atlas_paths(const char *primary, const char *fallback,
-                                 int frame_w, int frame_h, int frame_count) {
-    g_flag_primary_path = primary;
-    g_flag_fallback_path = fallback;
-    g_flag_req_w = frame_w;
-    g_flag_req_h = frame_h;
-    g_flag_req_count = frame_count;
-}
-
-static int ensure_flag_atlas(void) {
-    if (g_flag_tex && g_flag_frame_count > 0) return 1;
-    if (g_flag_tried) return 0;
-    g_flag_tried = 1;
-    if (g_flag_req_w <= 0 || g_flag_req_h <= 0 || g_flag_req_count <= 0)
-        return 0;
-    if (g_flag_primary_path &&
-        render_load_flag_atlas(g_flag_primary_path, g_flag_req_w, g_flag_req_h, g_flag_req_count) == 0)
-        return 1;
-    if (g_flag_fallback_path &&
-        render_load_flag_atlas(g_flag_fallback_path, g_flag_req_w, g_flag_req_h, g_flag_req_count) == 0)
-        return 1;
-    return 0;
-}
 
 int render_load_flag_atlas(const char *path, int frame_w, int frame_h, int frame_count) {
     int atlas_w = frame_w * frame_count;
@@ -1923,10 +1926,6 @@ int render_load_flag_atlas(const char *path, int frame_w, int frame_h, int frame
         return -1;
     }
 
-    if (g_flag_tex) {
-        glDeleteTextures(1, &g_flag_tex);
-        g_flag_tex = 0;
-    }
     glGenTextures(1, &g_flag_tex);
     glBindTexture(GL_TEXTURE_2D, g_flag_tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, atlas_w, atlas_h, 0,
@@ -1939,7 +1938,6 @@ int render_load_flag_atlas(const char *path, int frame_w, int frame_h, int frame
 
     free(data);
     g_flag_frame_count = frame_count;
-    g_flag_tried = 1;
 
     GLenum err = glGetError();
     fprintf(stderr, "render: flag atlas loaded %dx%d (%d frames) tex=%u gl_err=0x%x\n",
@@ -1948,12 +1946,10 @@ int render_load_flag_atlas(const char *path, int frame_w, int frame_h, int frame
 }
 
 int render_get_flag_frame_count(void) {
-    ensure_flag_atlas();
     return g_flag_frame_count;
 }
 
-void render_sprite_flag_ex(float x, float y, float size, int frame, int flip_x) {
-    ensure_flag_atlas();
+void render_sprite_flag(float x, float y, float size, int frame) {
     /* Camera-facing billboard quad anchored at pole base.
      * Pole base in sprite UV: u=0.22, v=0.88 (from top).
      * Quad = full sprite (size*2 x size*2), offset so pole base = (x, 0, y).
@@ -1963,8 +1959,7 @@ void render_sprite_flag_ex(float x, float y, float size, int frame, int flip_x) 
     float sprite_h = size * 2.0f;
     float pole_u = 0.22f;     /* pole base X fraction in sprite */
     float pole_v_top = 0.88f; /* pole base Y fraction from top */
-    float anchor_u = flip_x ? (1.0f - pole_u) : pole_u;
-    float local_l = -anchor_u * sprite_w;
+    float local_l = -pole_u * sprite_w;
     float local_r = local_l + sprite_w;
     float right_x = cosf(g_cam_rot);
     float right_z = sinf(g_cam_rot);
@@ -2007,8 +2002,6 @@ void render_sprite_flag_ex(float x, float y, float size, int frame, int flip_x) 
 
         float u0 = (float)frame / (float)g_flag_frame_count;
         float u1 = (float)(frame + 1) / (float)g_flag_frame_count;
-        float ul = flip_x ? u1 : u0;
-        float ur = flip_x ? u0 : u1;
 
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, g_flag_tex);
@@ -2018,12 +2011,12 @@ void render_sprite_flag_ex(float x, float y, float size, int frame, int flip_x) 
         glUniform1i(g_flat_tex,0);
 
         vb_reset();
-        vb_v(lx0, bot_y, lz0,  ul, 1.0f, 0);
-        vb_v(rx0, bot_y, rz0,  ur, 1.0f, 0);
-        vb_v(rx1, top_y, rz1,  ur, 0.0f, 0);
-        vb_v(lx0, bot_y, lz0,  ul, 1.0f, 0);
-        vb_v(rx1, top_y, rz1,  ur, 0.0f, 0);
-        vb_v(lx1, top_y, lz1,  ul, 0.0f, 0);
+        vb_v(lx0, bot_y, lz0,  u0, 1.0f, 0);
+        vb_v(rx0, bot_y, rz0,  u1, 1.0f, 0);
+        vb_v(rx1, top_y, rz1,  u1, 0.0f, 0);
+        vb_v(lx0, bot_y, lz0,  u0, 1.0f, 0);
+        vb_v(rx1, top_y, rz1,  u1, 0.0f, 0);
+        vb_v(lx1, top_y, lz1,  u0, 0.0f, 0);
 
         glVertexAttribPointer(g_flat_attr_pos,3,GL_FLOAT,GL_FALSE,24,g_vbuf);
         glVertexAttribPointer(g_flat_attr_uv,3,GL_FLOAT,GL_FALSE,24,g_vbuf+3);
@@ -2048,10 +2041,6 @@ void render_sprite_flag_ex(float x, float y, float size, int frame, int flip_x) 
     glEnable(GL_DEPTH_TEST);
 }
 
-void render_sprite_flag(float x, float y, float size, int frame) {
-    render_sprite_flag_ex(x, y, size, frame, 0);
-}
-
 void render_shutdown(void) {
     fbos_shutdown();
     /* SSAA FBO */
@@ -2069,20 +2058,10 @@ void render_shutdown(void) {
         glDeleteTextures(1, &g_flag_tex);
         g_flag_tex = 0;
     }
-#ifdef PLATFORM_QNX
-    if (g_kdk_annot_tex) {
-        glDeleteTextures(1, &g_kdk_annot_tex);
-        g_kdk_annot_tex = 0;
-    }
-#endif
     if (g_program) {
         glDeleteProgram(g_program);
         g_program = 0;
     }
-    g_flag_frame_count = 0;
-    g_lit_tried = g_shadow_tried = g_fxaa_tried = g_cutout_tried = g_flag_tried = 0;
-    g_warmup_stage = WARMUP_LIT;
-    g_active_pass = PASS_FLAT;
 }
 
 /* ================================================================
@@ -2092,23 +2071,46 @@ void render_shutdown(void) {
  * no depth test, no blending, overwrite mode.
  * ================================================================ */
 
+static int mask_slot(int layer, int set) {
+    return layer + (set && !g_next_shared ? FBO_ROAD_NEXT : 0);
+}
+
 static void begin_mask(int fbo_idx) {
-    fbo_bind(fbo_idx);
+    /* A clean set keeps its layers: the caller's painting replays without GPU work (vb_flush
+     * only advances the depth bias, as the composite that follows reads it).  So does a held
+     * set, which stays dirty and is painted in a later frame. */
+    if (g_mask_set) g_next_used = 1;
+    g_mask_skip = !g_set_dirty[g_mask_set] || g_mask_hold;
+    if (!g_mask_skip) {
+        /* The current maneuver has already been composited. Under memory
+         * pressure its pair can be reused if we repaint both next frame. */
+        if (g_mask_set && !g_fbos[FBO_ROAD_NEXT] && !g_next_shared)
+            g_next_shared = allocate_mask_pair(1) < 0;
+        fbo_bind(mask_slot(fbo_idx, g_mask_set));
+        g_mask_paints++;
+        if (fbo_idx == FBO_ROAD) g_set_road[g_mask_set] = 1;
+        else g_set_route[g_mask_set] = 1;
+    }
     glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
     use_flat_program(3.0f);
     glUniformMatrix4fv(g_flat_mvp,1,GL_FALSE,g_mvp_ortho_2d);
     g_z_bias = 0.0f;
+    g_mask_batch_count = 0;
+    g_mask_batching = !g_mask_skip && g_flat_attr_color >= 0;
 }
 
 static void end_mask(void) {
+    mask_batch_flush();
+    g_mask_batching = 0;
+    g_mask_skip = 0;
     fbo_unbind();
     glEnable(GL_BLEND);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     use_lit_program();
-    if (g_program) glUniformMatrix4fv(g_uni_mvp,1,GL_FALSE,g_mvp_current);
+    glUniformMatrix4fv(g_uni_mvp,1,GL_FALSE,g_mvp_current);
 }
 
 /* Apply a 2D rigid transform to the mask MVP (for rendering a second maneuver).
@@ -2142,17 +2144,10 @@ void render_pop_mask_transform(void) {
     memcpy(g_mvp_ortho_2d, g_mvp_ortho_2d_saved, sizeof(g_mvp_ortho_2d));
 }
 
-static int g_active_road_fbo = FBO_ROAD;
-
-void render_select_road_fbo(int idx) {
-    g_active_road_fbo = (idx == 1) ? 1 : 0;
-}
-
-void render_begin_outline_mask(void) { begin_mask(g_active_road_fbo); }
+void render_begin_outline_mask(void) { begin_mask(FBO_ROAD); }
 void render_end_outline_mask(void)   { end_mask(); }
 
 void render_begin_route_mask(void) {
-    g_route_mask_ready = 1;
     begin_mask(FBO_ROUTE);
 }
 
@@ -2164,12 +2159,22 @@ void render_begin_route_mask(void) {
  * No subtraction needed -- border/fill distinction is baked into FBO colors.
  * ================================================================ */
 
+/* The layer a set composites.  Set 1 falls back to set 0's layer when the next maneuver
+ * painted none: with one shared pair, that texture still held the current maneuver's. */
+static int composite_layer(int layer, const int *painted) {
+    int set = g_mask_set;
+    if (!painted[set] && set == 1 && painted[0]) set = 0;
+    return painted[set] ? mask_slot(layer, set) : -1;
+}
+
 /* The road FBO supplies fill and border RGB for one lit ground-plane quad. */
 static void composite_road_layer(void) {
     const material_preset_t *preset = material_preset(RENDER_MAT_ROAD_ASPHALT);
+    int road = composite_layer(FBO_ROAD, g_set_road);
 
+    if (road < 0) return;
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, g_fbo_texs[g_active_road_fbo]);
+    glBindTexture(GL_TEXTURE_2D, g_fbo_texs[road]);
     glUniform1i(g_uni_tex, 0);
     glUniform1f(g_uni_tex_mode, 7.0f);
 
@@ -2199,6 +2204,7 @@ static void composite_road_layer(void) {
 }
 
 void render_composite(void) {
+    if (g_mask_set) g_next_used = 1;
     /* Composite to screen as 3D quads with materials + perspective */
     use_lit_program();
     glEnable(GL_DEPTH_TEST);
@@ -2211,16 +2217,17 @@ void render_composite(void) {
     /* Layer 1: Road (combined outline+fill via painter's algorithm).
      * tex_mode 7 reads FBO RGB as base color -- white border gets paint-like shading,
      * grey fill gets asphalt-like shading, all with one material preset. */
-    if (g_program && g_fbo_texs[0])
-        composite_road_layer();
+    composite_road_layer();
 
     /* Layer 2: Route shadow on road surface. Only sample the route mask when it
      * was actually rendered; otherwise skip the pass instead of reading an
      * uninitialized texture. */
-    if (g_route_mask_ready && g_fbo_texs[FBO_ROUTE] && use_shadow_program(9.0f)) {
-        float gx = g_mask_half_w, gz = g_mask_half_h;
+    int route = composite_layer(FBO_ROUTE, g_set_route);
+    if (route >= 0) {
+        float gx = g_mask_half_w * 3.0f, gz = g_mask_half_h * 3.0f;
         glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, g_fbo_texs[FBO_ROUTE]);
+        glBindTexture(GL_TEXTURE_2D, g_fbo_texs[route]);
+        use_shadow_program(9.0f);
         glUniform1f(g_shadow_zbias, g_z_bias);
         g_z_bias += Z_BIAS_STEP;
 
@@ -2240,7 +2247,7 @@ void render_composite(void) {
 
     use_lit_program();
 
-    g_masks_dirty = 0;
+    if (!g_mask_hold) g_set_dirty[g_mask_set] = 0;
 }
 
 void render_reset_depth(void) {

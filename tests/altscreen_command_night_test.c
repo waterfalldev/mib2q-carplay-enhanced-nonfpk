@@ -13,6 +13,14 @@ static void *test_dlsym(void *handle, const char *symbol);
 #include <limits.h>
 
 /* Fail-closed leaves so GCC/Clang ASan+UBSan+TSan link without linker GC. */
+int hook_cluster_is_most(void) { return 0; }
+int hook_cluster_is_rgi(void) { return 0; }
+size_t hook_framework_module_count(void) { assert(!"unexpected MOST dispatch"); return 0; }
+const hook_module_def_t *hook_framework_module_at(size_t i) {
+    (void)i;
+    assert(!"unexpected MOST module lookup");
+    return NULL;
+}
 int altav_async_start(void (*failed)(uint32_t, void *), void *context) {
     (void)failed; (void)context;
     assert(!"unexpected forwarding worker start");

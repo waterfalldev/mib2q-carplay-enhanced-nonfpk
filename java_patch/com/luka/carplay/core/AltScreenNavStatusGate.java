@@ -144,6 +144,15 @@ public final class AltScreenNavStatusGate {
         gate.setMapOverlayBlocked(desiredMapOverlayBlocked);
     }
 
+    /** Read-only gate state for the bounded diagnostics. */
+    public static synchronized String describe() {
+        return "gate=" + (gate == null ? "none" : "installed")
+            + " desiredBlocked=" + desiredRouteBlocked
+            + " appliedBlocked=" + appliedRouteBlocked
+            + " positionBlocked=" + desiredCurrentPositionBlocked
+            + " installScheduled=" + installScheduled;
+    }
+
     /** NavigationJobs, before the stock setter's updateAll. A replaced service
      * is retired without publishing its snapshot to an obsolete endpoint. */
     public static synchronized CombiBAPServiceNavi prepareCombiBAPService(

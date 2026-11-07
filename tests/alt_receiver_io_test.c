@@ -1,5 +1,6 @@
 /* Real socket I/O: the shipping reader must drain data and remain cancellable. */
 #include "../hook/altscreen/receiver_io.h"
+#include "../hook/altscreen/screen_packet.h"
 #include <assert.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -55,6 +56,11 @@ static int alt_receiver_io_check(void)
     unsigned i;
     struct timespec before, after;
     long elapsed_ms;
+    const uint8_t header[ALT_HEADER_SIZE] = { 1, 2, 3, 0x80, 1, 0xff, 0xff, 0xff,
+                                             1, 2, 3, 4, 5, 6, 7, 0x80 };
+    assert(sizeof(header) == 128 && alt_packet_size(header) == UINT32_C(0x80030201));
+    assert(alt_packet_opcode(header) == ALT_PACKET_CONFIG);
+    assert(alt_packet_pts(header) == UINT64_C(0x8007060504030201));
     for (i = 0; i < sizeof(expected); ++i) expected[i] = (unsigned char)i;
 
     /* Both header and body are already buffered, followed by a close. The

@@ -31,17 +31,19 @@ EGLBoolean eglSwapInterval(EGLDisplay d, EGLint interval)
 EGLBoolean eglDestroySurface(EGLDisplay d, EGLSurface s)
 { (void)d; assert(s); ++destroys; return 1; }
 EGLint eglGetError(void) { return egl_error; }
+EGLContext eglCreateContext(EGLDisplay d, EGLConfig c, EGLContext s, const EGLint *a)
+{ (void)d; (void)c; (void)s; (void)a; assert(!"a window with a context never makes another"); return 0; }
 int main(void) {
-    g_egl_display = (EGLDisplay)1; g_egl_config = (EGLConfig)2; g_egl_context = (EGLContext)3;
-    assert(create_window_and_egl_surface() == 0 && intervals == 1);
-    platform_recreate_window("test-loss");
+    g_egl_display = (EGLDisplay)1; g_egl_config = (EGLConfig)2; g_arrows.context = (EGLContext)3;
+    assert(create_window_and_egl_surface(&g_arrows) == 0 && intervals == 1);
+    recreate_output(&g_arrows, "test-loss");
     assert(recreates == 1 && creates == 2 && destroys == 1 && intervals == 2);
-    fail_interval = 1; platform_recreate_window("test-interval-rejected");
-    assert(g_egl_surface == EGL_NO_SURFACE && intervals == 3 && destroys == 3);
-    fail_interval = 0; fail_bind = 1; platform_recreate_window("test-bind-failed");
-    assert(g_egl_surface == EGL_NO_SURFACE && intervals == 3 && destroys == 4);
-    fail_bind = 0; platform_recreate_window("test-retry");
-    assert(g_egl_surface != EGL_NO_SURFACE && intervals == 4);
+    fail_interval = 1; recreate_output(&g_arrows, "test-interval-rejected");
+    assert(g_arrows.surface == EGL_NO_SURFACE && intervals == 3 && destroys == 3);
+    fail_interval = 0; fail_bind = 1; recreate_output(&g_arrows, "test-bind-failed");
+    assert(g_arrows.surface == EGL_NO_SURFACE && intervals == 3 && destroys == 4);
+    fail_bind = 0; recreate_output(&g_arrows, "test-retry");
+    assert(g_arrows.surface != EGL_NO_SURFACE && intervals == 4);
 
     /* The health check tells the caller when it needs a new frame. */
     g_window_expected = 1;
@@ -65,13 +67,13 @@ int main(void) {
 
     /* Context loss reported on detach eglMakeCurrent must also stop recreate. */
     g_context_lost = 0; g_should_close = 0; g_window_expected = 1;
-    g_egl_display = (EGLDisplay)1; g_egl_config = (EGLConfig)2; g_egl_context = (EGLContext)3;
-    g_cs = (cluster_surface_t *)1;
+    g_egl_display = (EGLDisplay)1; g_egl_config = (EGLConfig)2; g_arrows.context = (EGLContext)3;
+    g_arrows.cs = (cluster_surface_t *)1;
     egl_error = 0x300d;
-    assert(create_window_and_egl_surface() == 0);
+    assert(create_window_and_egl_surface(&g_arrows) == 0);
     before = recreates;
     fail_detach = 1; egl_error = EGL_CONTEXT_LOST;
-    platform_recreate_window("test-detach-loss");
+    recreate_output(&g_arrows, "test-detach-loss");
     assert(platform_should_close() && !platform_surface_ready() && recreates == before);
     fail_detach = 0;
     platform_shutdown();

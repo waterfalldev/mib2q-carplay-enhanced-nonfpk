@@ -33,12 +33,14 @@
 #include "../framework/logging.h"
 #include "../framework/bus.h"
 #include "altscreen_hook.h"
+#include "display_fields.h"
 #include "maps_profile.h"
 #include "altscreen_av.h"
 #include "../../common/alt_timing_stats.h"
 #include "avcc_config.h"
 #include "command_policy.h"
 #include "receiver_io.h"
+#include "screen_packet.h"
 #include "../../common/alt_monotonic_condition.h"
 #ifdef __QNX__
 #include "receiver_runtime.h"
@@ -579,10 +581,7 @@ static void *build_rect(int64_t x, int64_t y, int64_t w, int64_t h)
 {
     void *d = cf_dictm(0, 0, dict_keycb, dict_valcb);
     if (!d) return 0;
-    if (set_i64(d, "originXPixels", x) != 0 ||
-        set_i64(d, "originYPixels", y) != 0 ||
-        set_i64(d, "widthPixels",   w) != 0 ||
-        set_i64(d, "heightPixels",  h) != 0) {
+    if (alt_set_rect(set_i64, d, x, y, w, h)) {
         if (cf_rel) cf_rel(d);
         return 0;
     }
@@ -715,14 +714,7 @@ static void *build_cluster_dict_cfg(int night, int zone_mode, int map_view, int 
     void *d = cf_dictm(0, 0, dict_keycb, dict_valcb);
     if (!d) return 0;
     if (set_str(d, "name", "Instrument Cluster") != 0 ||
-        set_i64(d, "type", 111) != 0 ||
-        /* Both wired and wireless default to 30 FPS to match the 30 Hz VC encoder
-         * (wireless remains overridable via ALTSCREEN_WIRELESS_MAX_FPS). */
-        set_i64(d, "maxFPS", alt_cluster_max_fps()) != 0 ||
-        set_i64(d, "widthPixels", g->w) != 0 ||
-        set_i64(d, "heightPixels", g->h) != 0 ||
-        set_i64(d, "widthPhysical", CLUSTER_PHYS_W) != 0 ||
-        set_i64(d, "heightPhysical", CLUSTER_PHYS_H) != 0)
+        alt_set_display(set_i64, d, alt_cluster_max_fps(), g->w, g->h, CLUSTER_PHYS_W, CLUSTER_PHYS_H))
         goto fail;
     /* CarKit's CARDisplayInfo parser reads the display identifier as "uid" (verified in the
      * iOS 26.1 CarKit decompile — initWithPhysicalScreenDictionary reads objectForKey:@"uid";
@@ -1501,7 +1493,6 @@ static void alt_on_server_info(void *session, void *info)
 #define OFF_FAMILY          85    /* session+85  = peerAddr sa_family (u8)         */
 #define OFF_AESKEY          456   /* session+456 = aesSessionKey                  */
 #define SVR_OFF_QOSDISABLED 452   /* server+452  = qosDisabled (u8)               */
-#define ALT_STREAM_TYPE     111
 
 /* Exported stock function pointers (resolved lazily via RTLD_DEFAULT).
  * The convenience AirPlayReceiverSessionForceKeyFrame export is intentionally
@@ -1804,7 +1795,6 @@ static int alt_add_response_stream(void *responseParams, void *streamDesc)
  *   opcode 0 = AES-CTR-encrypted AVCC access unit; 2/4 need no reply;
  *   plaintext opcode 5 carries optional numeric sender diagnostics. */
 
-#define ALT_HDR_SIZE  128
 #define ALT_MAX_BODY  (4u * 1024 * 1024)
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
 static uint64_t alt_pace_now_us(void)
@@ -1845,7 +1835,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
     uint8_t  aesctx[512] __attribute__((aligned(16)));
     int      aes_ready = 0;
     uint8_t  ls = 4;
-    uint8_t  hdr[ALT_HDR_SIZE];
+    uint8_t  hdr[ALT_HEADER_SIZE];
     uint8_t  cfg[4096];
     uint8_t *body = NULL;
     uint32_t bodycap = 0;
@@ -1900,15 +1890,14 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
         uint64_t read_started_us = alt_pace_now_us();
 #endif
-        if (alt_receiver_read_exact(fd, hdr, ALT_HDR_SIZE, &slot->stop, io) != 0) {
+        if (alt_receiver_read_exact(fd, hdr, ALT_HEADER_SIZE, &slot->stop, io) != 0) {
             LOG_INFO(LOG_MODULE,
                      "alt recv: header read ended stop=%d errno=%d after %lu frames",
                      slot->stop, errno, nframes);
             break;
         }
-        uint32_t bodySize = (uint32_t)hdr[0] | ((uint32_t)hdr[1] << 8) |
-                            ((uint32_t)hdr[2] << 16) | ((uint32_t)hdr[3] << 24);
-        uint8_t opcode = hdr[4];
+        uint32_t bodySize = alt_packet_size(hdr);
+        uint8_t opcode = alt_packet_opcode(hdr);
         if (bodySize > ALT_MAX_BODY) {
             LOG_ERROR(LOG_MODULE, "alt recv: invalid bodySize=%u opcode=%u", bodySize, opcode);
             break;                                         /* fail-closed on garbage length */
@@ -1925,7 +1914,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
             break;
         }
 
-        if (opcode == 1) {                                /* avcC config (NOT encrypted) */
+        if (opcode == ALT_PACKET_CONFIG) {                                /* avcC config (NOT encrypted) */
             uint32_t clen = 0;
             float cfgWidth = 0.0f, cfgHeight = 0.0f;
             char avccHex[129];
@@ -1960,23 +1949,17 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
                      "alt recv: avcC config encoded=%dx%d body=%u lengthSize=%u annexb=%u bytes=%s%s",
                      (int)(cfgWidth + 0.5f), (int)(cfgHeight + 0.5f), bodySize, ls, clen,
                      avccHex, (bodySize > hn) ? "..." : "");
-        } else if (opcode == 0) {                         /* encrypted AVCC video access unit */
+        } else if (opcode == ALT_PACKET_VIDEO) {                         /* encrypted AVCC video access unit */
             int is_idr,frame_valid;
             alt_avcc_frame_t prepared;
             alt_frame_meta_t frame_meta;
-            unsigned meta_i;
             memset(&frame_meta, 0, sizeof(frame_meta));
             frame_meta.sequence = nframes + 1;
             frame_meta.received_us = alt_timing_now_us();
-            for (meta_i = 0; meta_i < 8; ++meta_i)
-                frame_meta.sender_pts |= (uint64_t)hdr[8 + meta_i] << (8 * meta_i);
+            frame_meta.sender_pts = alt_packet_pts(hdr);
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
             uint64_t arrived_us = alt_pace_now_us();
-            uint64_t sender_pts = 0;
             int pace_forwarded = 0;
-            unsigned pace_i;
-            for (pace_i = 0; pace_i < 8; pace_i++)
-                sender_pts |= (uint64_t)hdr[8 + pace_i] << (8 * pace_i);
 #endif
             int crypto_error;
 #ifdef CARPLAY_WIRELESS_ALT
@@ -2091,7 +2074,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
                 alt_pace_record(&pace, arrived_us,
                     arrived_us >= read_started_us ? arrived_us - read_started_us : 0,
                     done_us >= arrived_us ? done_us - arrived_us : 0,
-                    sender_pts, pace_forwarded);
+                    frame_meta.sender_pts, pace_forwarded);
                 if (pace.frames >= 300) alt_pace_report(&pace, av_gen, &io_stats);
             }
 #endif
@@ -2101,7 +2084,7 @@ static void alt_recv_loop(altslot_t *slot, int fd, uint32_t av_gen)
                          nframes, bodySize, renderer_wait_idr);
         }
 #if ENABLE_LOGGING || ENABLE_ALTSCREEN_PACE_TRACE
-        else if (opcode == 5 && sender_trace) {
+        else if (opcode == ALT_PACKET_DIAGNOSTICS && sender_trace) {
             uint64_t now = alt_pace_now_us();
             ++sender_seen;
             /* The native payload is plaintext; never advance the AES stream
@@ -3370,6 +3353,14 @@ HOOK_EXPORT int AirPlayReceiverSessionSetNightMode(void *session, uint8_t night,
         pthread_mutex_unlock(&advert_lock);
     }
     rc = fn(session, night_val, completion, context);
+    if (rc == 0 && session && hook_cluster_is_most()) {
+        size_t count = hook_framework_module_count();
+        for (size_t i = 0; i < count; ++i) {
+            const hook_module_def_t *def = hook_framework_module_at(i);
+            if (def && def->airplay.on_night_mode) def->airplay.on_night_mode(session, night_val);
+        }
+        return rc;
+    }
     if (rc == 0 && session != NULL) {
         uint32_t gen = alt_generation_for_session(session);
         if (gen != 0) {
@@ -3769,15 +3760,19 @@ static void altscreen_shutdown(void)
     altav_shutdown();
 }
 
+/* A map-over-MOST cluster takes the phone's map through hook/mostmap instead. */
+/* Upstream's altScreen is the Virtual Cockpit's: a MOST cluster takes the mostmap module, an
+ * RGI-only cluster has no map display.  Unknown coding keeps it, so a VC never loses it. */
+static int altscreen_enabled(void) { return !hook_cluster_is_most() && !hook_cluster_is_rgi(); }
+
 /* AltScreen selects the Maps source-rate profile in iAP2 Identify, then
  * enables the feature in the SETUP response, publishes the two-display
  * contract in /info, and owns the
- * type-111 receiver that TearDown must stop.
- * AirPlayReceiverSessionSetNightMode stays interposed here — it has exactly one
- * consumer, so it needs no framework seam. */
+ * type-111 receiver that TearDown must stop. */
 const hook_module_def_t altscreen_module_def = {
     .name = "altscreen",
     .priority = HOOK_PRIORITY_NORMAL,
+    .enabled = altscreen_enabled,
     .on_identify = alt_maps_profile_identify,
     .on_init = altscreen_init,
     .on_shutdown = altscreen_shutdown,
@@ -3785,6 +3780,6 @@ const hook_module_def_t altscreen_module_def = {
         .on_setup_response = alt_on_setup_response,
         .on_server_info = alt_on_server_info,
         .on_teardown = alt_on_teardown,
-        .on_control = alt_on_control
+        .on_control = alt_on_control,
     }
 };

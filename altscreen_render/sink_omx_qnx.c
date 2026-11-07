@@ -35,6 +35,7 @@
 #include "screen_egl_present.h"
 #include "h264_sps.h"
 #include "pipeline_timing.h"
+#include "qcom_decoder.h"
 #include "../common/alt_timing_stats.h"
 #include "loader/loader_layout.h"
 #include <pthread.h>
@@ -54,14 +55,8 @@
 #include <sys/neutrino.h>   /* setprio() */
 #endif
 
-#define kOMXDecoderName   "OMX.qcom.video.decoder.avc"
 #define kInPortIndex      0
 #define kOutPortIndex     1
-
-/* Native output is mandatory on this decoder.  Requesting linear NV12 (0x27)
- * is accepted by SetParameter but the Loaded->Idle transition never completes. */
-#define kQOMX_ColorFmt_32m            0x7F000004
-#define kQOMX_ExtIndex_DisplayPicBuf  "OMX.QCOM.index.config.video.DisplayPictureBuffer"
 
 typedef struct {
     OMX_TICKS stamp;
@@ -1042,6 +1037,7 @@ static int _ConfigurePorts(ScreenSink *me) {
     pd.nPortIndex = kOutPortIndex;
     if (OMX_GetParameter(me->decoder, OMX_IndexParamPortDefinition, &pd)) return -1;
     pd.format.video.xFramerate = 30u << 16;
+    /* Linear NV12 is accepted, but Loaded -> Idle then stalls. */
     pd.format.video.eColorFormat = (OMX_COLOR_FORMATTYPE)kQOMX_ColorFmt_32m;
     if (me->width > 0 && me->height > 0) {
         pd.format.video.nFrameWidth  = (OMX_U32)me->width;
@@ -1071,20 +1067,6 @@ static int _ConfigurePorts(ScreenSink *me) {
     return 0;
 }
 
-/* MU1316 libairplay 0x86ea8 and Qcom extension 0x7f100008: the name says
- * "config", but OEM uses Get/SetParameter and a 20-byte payload. Word +8 is
- * preserved from GetParameter; its vendor meaning is intentionally not guessed. */
-typedef struct {
-    OMX_U32 nSize;
-    OMX_VERSIONTYPE nVersion;
-    OMX_U32 vendorWord;
-    OMX_U32 enabled;
-    OMX_U32 mode;
-} DecoderOrderParam;
-typedef char DecoderOrderAbi[(sizeof(DecoderOrderParam) == 20 &&
-    offsetof(DecoderOrderParam, enabled) == 12 &&
-    offsetof(DecoderOrderParam, mode) == 16) ? 1 : -1];
-
 static int _EnableDecoderOrderMode(ScreenSink *me) {
     OMX_INDEXTYPE idx;
     DecoderOrderParam on;
@@ -1092,15 +1074,15 @@ static int _EnableDecoderOrderMode(ScreenSink *me) {
     const char *stage = "GetExtensionIndex";
     err = OMX_GetExtensionIndex(me->decoder, (OMX_STRING)kQOMX_ExtIndex_DisplayPicBuf, &idx);
     if (err != OMX_ErrorNone) goto fail;
-    memset(&on, 0, sizeof(on)); on.nSize = sizeof(on); on.nVersion.nVersion = 0x101u /* OEM 1.1.0.0 */;
+    on = decoder_order_param();
     stage = "GetParameter";
     err = OMX_GetParameter(me->decoder, idx, &on);
     if (err != OMX_ErrorNone) goto fail;
-    on.enabled = 1; on.mode = 1;
+    decoder_order_enable(&on);
     stage = "SetParameter";
     err = OMX_SetParameter(me->decoder, idx, &on);
     if (err != OMX_ErrorNone) goto fail;
-    memset(&on, 0, sizeof(on)); on.nSize = sizeof(on); on.nVersion.nVersion = 0x101u /* OEM 1.1.0.0 */;
+    on = decoder_order_param();
     stage = "readback";
     err = OMX_GetParameter(me->decoder, idx, &on);
     if (err != OMX_ErrorNone) goto fail;

@@ -81,8 +81,30 @@ static int h264_is_high_profile(uint32_t profile_idc) {
     }
 }
 
+/* Optional VUI fields must never invalidate otherwise valid VC geometry. */
+typedef struct { int full_range, matrix; } h264_colour_t;
+
+static void h264_sps_colour(h264_bs_t *bs, h264_colour_t *out) {
+    int full, matrix = -1;
+    if (!h264_bs_read_bits(bs, 1)) return;  /* no VUI */
+    if (h264_bs_read_bits(bs, 1) && h264_bs_read_bits(bs, 8) == 255)
+        h264_bs_read_bits(bs, 32);
+    if (h264_bs_read_bits(bs, 1)) h264_bs_read_bits(bs, 1);
+    if (!h264_bs_read_bits(bs, 1)) return;  /* no video signal type */
+    h264_bs_read_bits(bs, 3);
+    full = (int)h264_bs_read_bits(bs, 1);
+    if (h264_bs_read_bits(bs, 1)) {
+        h264_bs_read_bits(bs, 16);
+        matrix = (int)h264_bs_read_bits(bs, 8);
+    }
+    if (!bs->err) {
+        out->full_range = full;
+        out->matrix = matrix;
+    }
+}
+
 static int h264_parse_sps_rbsp(const uint8_t *rbsp, size_t len,
-                               int *width_out, int *height_out) {
+                               int *width_out, int *height_out, h264_colour_t *colour) {
     h264_bs_t bs;
     uint32_t profile_idc, chroma_format_idc = 1u, separate_colour_plane = 0u;
     uint32_t poc_type, pic_w_mbs, pic_h_map, frame_mbs_only;
@@ -187,6 +209,7 @@ static int h264_parse_sps_rbsp(const uint8_t *rbsp, size_t len,
     if (vis_w < 320 || vis_w > 1920 || vis_h < 240 || vis_h > 1088) return -1;
     if ((vis_w & 1) || (vis_h & 1)) return -1;
 
+    if (colour) h264_sps_colour(&bs, colour);
     *width_out = vis_w;
     *height_out = vis_h;
     return 0;
@@ -194,9 +217,10 @@ static int h264_parse_sps_rbsp(const uint8_t *rbsp, size_t len,
 
 /* Locate the first SPS NAL (type 7) in an Annex-B buffer, strip emulation
  * prevention bytes (00 00 03), and return its cropped visible frame size. */
-static int h264_sps_parse_annexb(const uint8_t *data, size_t len,
-                                 int *width_out, int *height_out) {
+static int h264_sps_read_annexb(const uint8_t *data, size_t len, int *width_out,
+                                 int *height_out, h264_colour_t *colour) {
     size_t i = 0;
+    if (colour) colour->matrix = colour->full_range = -1;
     if (!data || len < 5u || !width_out || !height_out) return -1;
 
     while (i + 3u < len) {
@@ -237,11 +261,16 @@ static int h264_sps_parse_annexb(const uint8_t *data, size_t len,
                 rbsp[rbsp_len++] = b;
                 zeros = (b == 0u) ? (zeros + 1u) : 0u;
             }
-            if (h264_parse_sps_rbsp(rbsp, rbsp_len, width_out, height_out) == 0)
+            if (h264_parse_sps_rbsp(rbsp, rbsp_len, width_out, height_out, colour) == 0)
                 return 0;
         }
     }
     return -1;
+}
+
+static inline int h264_sps_parse_annexb(const uint8_t *data, size_t len,
+                                        int *width_out, int *height_out) {
+    return h264_sps_read_annexb(data, len, width_out, height_out, NULL);
 }
 
 #endif /* ALTSCREEN_H264_SPS_H */

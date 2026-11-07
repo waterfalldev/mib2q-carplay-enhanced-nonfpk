@@ -10,7 +10,9 @@ if [ -r "$H/carplay.env" ]; then
 elif [ -r "${0%/*}/carplay.env" ]; then
     . "${0%/*}/carplay.env"
 else
-    echo "[startup] WARN carplay.env missing under $H - running with stock defaults" >> "$WLOG"
+    # Wired-only packages omit carplay.env. The native vehicle hook defaults both off.
+    export IAP2_VEHICLE_STATUS="${IAP2_VEHICLE_STATUS:-on}"
+    export IAP2_VEHICLE_SPEED="${IAP2_VEHICLE_SPEED:-on}"
 fi
 DIODIR=${DIODIR:-/mnt/app/eso/bin/apps}
 OWNER_FILE=${OWNER_FILE:-/ramdisk/var/run/.carplay_dio_generation}
@@ -83,6 +85,17 @@ if [ "${CARPLAY_DIO_OWNER_MODE:-}" = wireless ]; then
     [ -n "${CP_WIRELESS_APAC:-}" ] && export AUDIO_SPATIAL_CODEC_LIB="$CP_WIRELESS_APAC"
 fi
 [ -r "$HOOK_LIB" ] || startup_fail
+# Native cluster altScreen (stream 111).
+export ALTSCREEN_HANDLE_ALT=1
+export ALTSCREEN_ADVERT_DISPLAYS=1
+
+# Video decode feed tuning (hook module "decoder_optimize"; reversed facts in
+# dio_asm_to_c/_legacy_attempt/libairplay-mhi2q/reversed/04_video_decoder_optimization.md).
+# The hook automatically reduces the decode-feed and present queues from 4 to 2
+# after verifying the stock libairplay and both patch signatures.
+# Optional thread priority, read natively by stock libairplay
+# (OmxVideoImpl::initialize); default 17.
+# export SCREEN_RECEIVER_THREAD_PRIO=32
 
 echo "[startup] exec dio_manager pid=$DIO_PID monitor=$MONITOR_PID" >> "$WLOG"
 export LD_PRELOAD="$HOOK_LIB"

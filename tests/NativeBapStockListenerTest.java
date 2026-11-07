@@ -62,7 +62,7 @@ public class NativeBapStockListenerTest {
         raw.updateTurnToInfo("", "");
         gate.requestReplay(false); gate.replayPending();
         check(sink.turn.equals("turn-latest"),"repeated cleanup not restored");
-        System.out.println("NativeBapStockListenerTest: PASS (actual stock listener, gated updates, native restoration despite dedup, repeated cleanup)");
         System.out.println("Scope: bytecode component test, not a full Navigation/vehicle test.");
+        System.out.println("NativeBapStockListenerTest: PASS (actual stock listener, gated updates, native restoration despite dedup, repeated cleanup)");
     }
 }

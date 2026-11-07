@@ -147,6 +147,9 @@ if [ "$want_route" = 1 ]; then
         ClusterKdkSyncTest ClusterKdkBapChainTest ClusterKdkRendererLifecycleTest
         com.luka.carplay.rgd.LaneGuidanceLifecycleTest com.luka.carplay.rgd.RgiDeliveryRecoveryTest
         com.luka.carplay.rgd.CurrentPositionDeliveryTest com.luka.carplay.rgd.RouteInfoTimeoutTest
+        com.luka.carplay.core.RgdTeardownTest
+        NativeGuidanceStateTest MostArrowsTest MostViewHandshakeTest MostMapViewTest
+        ClusterOwnershipTest com.luka.carplay.core.ClusterCoreTest
         com.luka.carplay.rgd.NativeBapReplayTest com.luka.carplay.core.NativeBapHandoffTest
         NativeBapStockListenerTest)
     route_runtime=(KomoGraphicsStateTest com.luka.carplay.rgd.CurrentPositionStockChainTest)
@@ -227,7 +230,7 @@ if [ "$want_transports" = 1 ]; then
     compile altctl "$PATCH_JAR:$STOCK_JAR" "$TESTS/AltscreenControlTransportTest.java"
     queue AltscreenControlTransportTest "$COMPILED_DIR:$PATCH_JAR:$STOCK_JAR" com.luka.carplay.core.AltscreenControlTransportTest yes ''
     # The actual lifecycle worker against controllable external modules.
-    compile lifecycle "$HOST_CP" "$CORE/CarPlayApp.java" "$CORE/Module.java" \
+    compile lifecycle "$HOST_CP" "$CORE/CarPlayApp.java" "$CORE/Module.java" "$CORE/Features.java" \
         "$TESTS/CarPlayAppLifecycleTest.java" \
         "$STUBS/app-lifecycle/com/luka/carplay/core/LifecycleFixtures.java" \
         "$STUBS/app-lifecycle/com/luka/carplay/connectivity/CarPlaySettingsUi.java" \

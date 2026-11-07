@@ -196,7 +196,7 @@ static int av_negotiate_locked(int fd, uint64_t transaction_deadline) {
         if (got <= 0)
             return -1;
         {
-            alt_control_record_t record;
+            alt_control_record_t record = {0};
             int parsed = alt_control_commit(&g_transport.control, (size_t)got, &record);
             if (parsed < 0 || (g_transport.control.used >= 4 &&
                                alt_wire_u32(g_transport.control.bytes) != ALT_WIRE_HELLO))
@@ -419,40 +419,6 @@ static void av_set_config(uint32_t gen, const uint8_t *annexb_cfg, uint32_t len)
         }
     }
     pthread_mutex_unlock(&g_transport.lock);
-}
-
-/* Convert AVCC (length_size-byte BE length prefixes) → Annex-B (00 00 00 01
- * start codes).  All arithmetic uses subtraction form so hostile length fields
- * cannot wrap: `nal > inlen - i` never underflows (loop keeps i <= inlen).
- * Reject the whole access unit if any length is malformed; forwarding a prefix
- * loses decoder references and conceals the need for a new IDR.
- * `out == NULL` = measure only. Returns the exact
- * Annex-B byte count (identical for measure and write passes → exact alloc). */
-static uint32_t avcc_to_annexb(const uint8_t *in, uint32_t inlen, uint8_t ls,
-                               uint8_t *out, uint32_t outcap, int *is_idr)
-{
-    uint32_t i = 0, o = 0;
-    int idr = 0;
-    if (is_idr) *is_idr = 0;
-    if (ls < 1 || ls > 4) return 0;
-    while (inlen - i >= ls) {                            /* i <= inlen invariant */
-        uint32_t nal = 0, k;
-        for (k = 0; k < ls; k++) nal = (nal << 8) | in[i + k];
-        i += ls;                                         /* i <= inlen (checked above) */
-        if (nal == 0 || nal > inlen - i) return 0;
-        if (nal > 0xFFFFFFFFu - 4 || o > 0xFFFFFFFFu - 4 - nal) return 0;
-        if ((in[i] & 0x1f) == 5) idr = 1;
-        if (out) {
-            if (o + 4 + nal > outcap) return 0;
-            out[o] = 0; out[o + 1] = 0; out[o + 2] = 0; out[o + 3] = 1;
-            memcpy(out + o + 4, in + i, nal);
-        }
-        o += 4 + nal;
-        i += nal;
-    }
-    if (i != inlen) return 0;
-    if (is_idr) *is_idr = idr;
-    return o;
 }
 
 void altav_shutdown_if_owner(uint32_t gen)

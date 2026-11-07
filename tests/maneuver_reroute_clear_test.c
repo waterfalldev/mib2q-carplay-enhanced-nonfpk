@@ -83,14 +83,11 @@ static cr_scene_info_t t_scene_info;
 /* ------------------------------------------------------------------ */
 /* Stubs (signatures match the headers included above)                */
 /* ------------------------------------------------------------------ */
-static int t_read_pixels_calls;
-void glReadPixels(int x, int y, int w, int h, unsigned format, unsigned type, void *pixels)
-{ (void)x; (void)y; (void)w; (void)h; (void)format; (void)type; (void)pixels; t_read_pixels_calls++; }
+static int t_screenshot_calls;
 
 static int t_surface_lost_at = -1;      /* iteration in which the idle window is lost */
 static int t_surface_lost, t_failed_recreates;
 static int t_surface_ready = 1, t_blind_draws, t_swaps_after_loss;
-static int t_warmup_pending, t_blind_warmups, t_warmups_ok;
 
 /* TCP server: scripted */
 int cr_server_init(int port) { (void)port; return 0; }
@@ -136,8 +133,6 @@ void platform_poll(void) {}
 int platform_should_close(void) { return t_iter >= t_nb; }
 void platform_shutdown(void) {}
 void platform_get_framebuffer_size(int *w, int *h) { *w = CR_DEFAULT_WIDTH; *h = CR_DEFAULT_HEIGHT; }
-void platform_get_routing_ids(int *d, int *c, int *o) { *d = CR_DISPLAY_ID; *c = CR_CONTEXT_ID; *o = CR_DISPLAYABLE_ID; }
-void platform_ensure_focus(void) {}
 int platform_check_and_recover_window(void) {
     if (!t_surface_lost) return 0;
     t_surface_ready = t_failed_recreates-- <= 0;
@@ -145,21 +140,16 @@ int platform_check_and_recover_window(void) {
     return 1;
 }
 void platform_release_displayable(void) {}
-int platform_key_tap(int key) { (void)key; return 0; }
+/* a MOST output window is not exercised here: generation 0 never changes, so apply_output() is idle */
+void platform_check_output(void) {}
+unsigned platform_get_output(int *ww, int *wh, int *x, int *y, int *w, int *h, int *opaque) {
+    *ww = CR_DEFAULT_WIDTH; *wh = CR_DEFAULT_HEIGHT; *x = 0; *y = 0; *w = CR_DEFAULT_WIDTH; *h = CR_DEFAULT_HEIGHT; *opaque = 0;
+    return 0;
+}
+long platform_free_memory_kb(void) { return -1; }
 
 /* render */
 int render_init(int w, int h) { (void)w; (void)h; return 0; }
-int render_warmup_pending(void) { return t_warmup_pending; }
-int render_warmup_step(void) {
-    if (!platform_surface_ready()) {
-        t_blind_warmups++;
-        t_warmup_pending = 0; /* simulates g_lit_tried=1 permanently failing warmup */
-        return 0;
-    }
-    t_warmups_ok++;
-    t_warmup_pending = 0;
-    return 1;
-}
 void render_clear_frame(void) { t_clear_frames++; }
 int render_lit_ready(void) { return 1; }
 void render_set_flag_atlas_paths(const char *a, const char *b, int w, int h, int n)
@@ -195,6 +185,22 @@ void render_set_viewport(int w, int h) { (void)w; (void)h; }
 void render_begin_frame(void) {}
 void render_end_frame(void) {}
 void render_shutdown(void) {}
+int render_set_output(int ww, int wh, int x, int y, int w, int h, int opaque) {
+    (void)ww; (void)wh; (void)x; (void)y; (void)w; (void)h; (void)opaque; return 0;
+}
+int render_output_is_opaque(void) { return 0; }
+void render_get_render_size(int *w, int *h) { *w = CR_DEFAULT_WIDTH; *h = CR_DEFAULT_HEIGHT; }
+int render_capture_output(const char *path) {
+    if (!platform_surface_ready()) t_blind_draws++;
+    if (strstr(path, "outage_shot")) t_screenshot_calls++;
+    return 0;
+}
+void render_invalidate_next_masks(void) {}
+unsigned render_mask_paint_count(void) { return 0; }
+void map_layer_start(void) {}
+void map_layer_stop(void) {}
+void cluster_video_start(void) {}
+void cluster_video_stop(void) {}
 
 /* maneuver (drawing/animation engine): instantaneous transitions */
 void maneuver_commit_pushed_state(const maneuver_state_t *s) { (void)s; }
@@ -480,7 +486,7 @@ static void t_cap_run(const char *name, const char *seq, int spread) {
 /* The window goes away while the renderer idles on an unchanged maneuver. The new
  * window is empty, so the maneuver must be painted again without any command, and
  * nothing may be drawn while no surface exists. */
-static void t_surface_run(const char *name, int failed_recreates, int with_warmup, int with_screenshot) {
+static void t_surface_run(const char *name, int failed_recreates, int with_screenshot) {
     char *argv[2];
     memset(t_batches, 0, sizeof(t_batches));
     memset(t_delay_ms, 0, sizeof(t_delay_ms));
@@ -493,9 +499,7 @@ static void t_surface_run(const char *name, int failed_recreates, int with_warmu
     t_nb = 45;
     t_surface_lost_at = 25; t_failed_recreates = failed_recreates;
     t_blind_draws = t_swaps_after_loss = 0;
-    t_warmup_pending = with_warmup;
-    t_blind_warmups = t_warmups_ok = 0;
-    t_read_pixels_calls = 0;
+    t_screenshot_calls = 0;
     t_iter = t_cur = t_qpos = t_draws = 0;
     g_anim_prev_rendered = 0;
     argv[0] = (char *)"maneuver_render"; argv[1] = NULL;
@@ -503,14 +507,11 @@ static void t_surface_run(const char *name, int failed_recreates, int with_warmu
     if (t_swaps_after_loss == 0) t_fail(name, "idle", "recreated window was never painted");
     if (t_swaps_after_loss > 2) t_fail(name, "idle", "renderer kept repainting after recovery");
     if (t_blind_draws) t_fail(name, "idle", "drew without a surface");
-    if (t_blind_warmups) t_fail(name, "idle", "ran warmup without a surface");
-    if (with_warmup && t_warmups_ok == 0) t_fail(name, "idle", "warmup never ran after recovery");
     if (with_screenshot) {
-        if (t_read_pixels_calls == 0) t_fail(name, "idle", "screenshot lost during outage");
+        if (t_screenshot_calls == 0) t_fail(name, "idle", "screenshot lost during outage");
         unlink("snap_000_outage_shot.ppm");
     }
     t_surface_lost_at = -1; t_surface_lost = 0; t_surface_ready = 1;
-    t_warmup_pending = 0;
 }
 
 int main(void) {
@@ -548,8 +549,8 @@ int main(void) {
     t_failures += t_cap_failures;
     runs += 6;
 
-    t_surface_run("window-lost-while-idle", 0, 0, 0);
-    t_surface_run("window-lost-recreate-delayed", 3, 1, 1);
+    t_surface_run("window-lost-while-idle", 0, 0);
+    t_surface_run("window-lost-recreate-delayed", 3, 1);
     runs += 2;
 
     fflush(stdout);
