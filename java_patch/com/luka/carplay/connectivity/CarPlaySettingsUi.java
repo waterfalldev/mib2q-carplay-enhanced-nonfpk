@@ -480,7 +480,7 @@ public final class CarPlaySettingsUi {
      *  Neither can a unit whose hook was told to bypass: the rows would store values and send
      *  commands that change nothing in the sound. */
     public static boolean available() {
-        return amplifier > 3 && hookProcessesAudio();
+        return com.luka.carplay.core.Features.UPMIX && amplifier > 3 && hookProcessesAudio();
     }
 
     /** The shared runtime env file the installer writes; its AUDIO_AMP_MODE line drives the

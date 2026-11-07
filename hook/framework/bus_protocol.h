@@ -99,6 +99,8 @@
 #define EVT_APPLINKS_ICON       0x0048  /* text: bundle, hash, path            */
 #define EVT_AUDIO_FORMAT        0x0049  /* sticky binary [u8 fmt]: 0=none,     */
                                         /* 1=2.0, 2=5.1, 3=5.1.2               */
+#define EVT_MOST_MAP_VIDEO      0x0050  /* text: live:b stream:n - the phone's */
+                                        /* cluster stream reaches the MOST map  */
 
 /* ============================================================
  * Command types (Java -> Hook)
@@ -150,6 +152,10 @@
 #define CMD_AUDIO_CFG           0x011E  /* binary [u8 height20 0/1][u8 height51 0/1] */
                                         /* ML Height synthesis toggles (8ch)   */
 #define CMD_APPLINKS_REFRESH    0x011F  /* [u8 mode=1] or ASCII bundleID icon  */
+#define CMD_MOST_MAP_ZOOM       0x0120  /* binary [int8 signed MapScale step]: */
+                                        /* changeMapZoomLevel for the MOST map  */
+#define CMD_MOST_MAP_APPEARANCE 0x0121  /* binary [u8 night 0/1]: setNightMode  */
+                                        /* for the MOST map's cluster display  */
 /* NOTE: dispatchable inbound types must be < MAX_TYPES in bus.c (grown to      */
 /* cover this 0x11x block).                                                     */
 

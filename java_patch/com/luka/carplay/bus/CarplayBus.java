@@ -34,7 +34,7 @@ public final class CarplayBus {
     public static final int    MAGIC = 0x43504842;   /* "CPHB" */
     public static final int    HEADER_SIZE = 16;
     public static final int    MAX_PAYLOAD = 128 * 1024;
-    public static final int    MAX_TYPES = 0x0120;
+    public static final int    MAX_TYPES = 0x0122;
 
     /* flags */
     public static final int FLAG_STICKY = 0x01;
@@ -45,8 +45,10 @@ public final class CarplayBus {
     public static final int EVT_HELLO       = 0x0001;
     public static final int EVT_SYNC_BEGIN  = 0x0002;
     public static final int EVT_SYNC_END    = 0x0003;
+    public static final int EVT_PONG        = 0x0004;   /* reply to CMD_PING */
     public static final int EVT_COVERART    = 0x0010;
     public static final int EVT_RGD_UPDATE  = 0x0020;
+    public static final int EVT_DEVICE_STATE = 0x0030;  /* reserved */
     public static final int EVT_TEL_LISTS   = 0x0040;   /* sticky text: r.* recents, f.* favorites */
     public static final int EVT_TEL_COMM    = 0x0041;   /* sticky text: signal, registration, airplane, carrier */
     public static final int EVT_PINCH_READY = 0x0042;   /* sticky binary: [u32 BE token] */
@@ -57,9 +59,11 @@ public final class CarplayBus {
     public static final int EVT_APPLINKS_CATALOG   = 0x0047; /* sticky text: state, n, a.<i> */
     public static final int EVT_APPLINKS_ICON      = 0x0048; /* text: bundle, hash, path */
     public static final int EVT_AUDIO_FORMAT       = 0x0049; /* sticky binary: [u8 fmt 0=none 1=2.0 2=5.1 3=5.1.2] */
+    public static final int EVT_MOST_MAP_VIDEO = 0x0050;  /* live:b stream:n - the phone's cluster stream reaches the MOST map */
 
     /* commands Java -> hook (mirror bus_protocol.h) */
     public static final int CMD_SYNC_REQ       = 0x0100;   /* replay all sticky state       */
+    public static final int CMD_PING           = 0x0101;   /* echo test */
     public static final int CMD_ALT_ZOOM       = 0x0110;   /* [i8 signed MapScale step]     */
     public static final int CMD_ALT_ZONE       = 0x0111;   /* [u8 0=full/1=sport/2=classic][u16 LE durationMs] */
     public static final int CMD_ALT_ZONE_ACK   = 0x0112;   /* hook->Java [u8 mode][i32 LE status]       */
@@ -73,6 +77,8 @@ public final class CarplayBus {
     public static final int CMD_CURSOR_STATE   = 0x011D;   /* binary: [u8 flags][u16 LE x][u16 LE y][u8 alpha][4B rsvd=0] */
     public static final int CMD_AUDIO_CFG      = 0x011E;   /* binary: [u8 height20 0/1][u8 height51 0/1] */
     public static final int CMD_APPLINKS_REFRESH = 0x011F; /* [u8 1] or ASCII bundleID */
+    public static final int CMD_MOST_MAP_ZOOM       = 0x0120;   /* [i8 signed MapScale step] for the MOST map */
+    public static final int CMD_MOST_MAP_APPEARANCE = 0x0121;   /* [u8 night 0/1] for the MOST map's cluster display */
 
     public interface Listener {
         void onFrame(int type, int flags, byte[] payload, int len);
@@ -346,19 +352,23 @@ public final class CarplayBus {
     /* ---- text payload parser (hook -> Java "key:type:val\n" frames) ---- */
     public static class Data {
         private static final int MAX = 1024;
-        private String[] keys = new String[MAX];
-        private String[] vals = new String[MAX];
-        private int count = 0;
+        /* The keys in frame order; values by key, the first of a repeated key winning. */
+        private final java.util.ArrayList keys = new java.util.ArrayList();
+        private final java.util.HashMap vals = new java.util.HashMap();
         private boolean overflow;
 
         void put(String key, String value) {
-            if (count < MAX) { keys[count] = key; vals[count] = value; count++; }
-            else overflow = true;
+            if (keys.size() >= MAX) { overflow = true; return; }
+            keys.add(key);
+            if (!vals.containsKey(key)) vals.put(key, value);
         }
 
+        /** The i-th key of the frame, in frame order. */
+        public String key(int i) { return (String) keys.get(i); }
+
         public String str(String key, String def) {
-            for (int i = 0; i < count; i++) if (key.equals(keys[i])) return vals[i];
-            return def;
+            String v = (String) vals.get(key);
+            return v != null ? v : def;
         }
         public String str(String key) { return str(key, null); }
 
@@ -398,11 +408,8 @@ public final class CarplayBus {
             }
             return out;
         }
-        public boolean has(String key) {
-            for (int i = 0; i < count; i++) if (key.equals(keys[i])) return true;
-            return false;
-        }
-        public int size() { return count; }
+        public boolean has(String key) { return vals.containsKey(key); }
+        public int size() { return keys.size(); }
         public boolean overflowed() { return overflow; }
     }
 

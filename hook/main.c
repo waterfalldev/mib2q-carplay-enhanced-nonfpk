@@ -19,6 +19,7 @@
 #include "coverart/coverart_hook.h"
 #include "applinks/applinks_hook.h"
 #include "altscreen/altscreen_hook.h"
+#include "mostmap/most_map_hook.h"
 #include "telephony/tel_hook.h"
 #include "vehicle/vehicle_hook.h"
 #include "media/media_nav_hook.h"
@@ -44,6 +45,7 @@ const hook_module_def_t* const hook_module_table[] = {
     &coverart_module_def,
     &applinks_module_def,
     &altscreen_module_def,
+    &most_map_module_def,   /* instead of altscreen on a map-over-MOST cluster */
     &tel_module_def,
     &vehicle_module_def,
     &media_nav_module_def,

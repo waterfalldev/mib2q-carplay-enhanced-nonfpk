@@ -701,11 +701,28 @@ static void worker_counters_reset(void)
     g_worker_first_row_boundary = g_worker_max_lateness = 0;
 }
 
-/* block = 512 (one boundary per block) or 768 (the realtime period, one or
- * two); pace_ms > 0 sleeps between blocks */
-static void worker_drive(int16_t *output, size_t block, unsigned pace_ms, int step_by_hand)
+static void worker_wait_completed(uint32_t expected_results)
+{
+    struct spa_scene_mask_worker_stats stats;
+    const struct timespec pause = {0, 1000000L};
+    unsigned attempt;
+
+    for (attempt = 0; attempt < 2000u; ++attempt) {
+        spa_scene_mask_worker_get_stats(&g_worker, &stats);
+        if (stats.completed == stats.submitted &&
+            __atomic_load_n(&g_worker._result_published, __ATOMIC_ACQUIRE) == expected_results)
+            return;
+        (void)nanosleep(&pause, NULL);
+    }
+    assert(0 && "mask worker did not finish the submitted block");
+}
+
+/* A 768-frame block may submit two jobs. In the paced scenario let the
+ * real worker finish both before the next block, including after reset. */
+static void worker_drive(int16_t *output, size_t block, int paced, int step_by_hand)
 {
     size_t frame, count;
+    uint32_t first_result = __atomic_load_n(&g_worker._result_published, __ATOMIC_ACQUIRE);
 
     for (frame = 0; frame < TEST_FRAMES; frame += count) {
         count = TEST_FRAMES - frame < block ? TEST_FRAMES - frame : block;
@@ -714,28 +731,10 @@ static void worker_drive(int16_t *output, size_t block, unsigned pace_ms, int st
                SPA_STEREO_UPMIX_OK);
         if (step_by_hand)
             while (spa_scene_mask_worker_step(&g_worker)) {}
-        if (pace_ms) {
-            struct timespec pause;
-
-            pause.tv_sec = 0;
-            pause.tv_nsec = (long)pace_ms * 1000000L;
-            (void)nanosleep(&pause, NULL);
+        if (paced) {
+            uint32_t rows = g_worker_boundaries > 2u ? g_worker_boundaries - 2u : 0u;
+            worker_wait_completed(first_result + rows);
         }
-    }
-}
-
-static void worker_wait_completed(struct spa_scene_mask_worker_stats *stats)
-{
-    unsigned attempt;
-
-    for (attempt = 0; attempt < 2000u; ++attempt) {
-        struct timespec pause;
-
-        spa_scene_mask_worker_get_stats(&g_worker, stats);
-        if (stats->completed == stats->submitted) return;
-        pause.tv_sec = 0;
-        pause.tv_nsec = 1000000L;
-        (void)nanosleep(&pause, NULL);
     }
 }
 
@@ -807,8 +806,8 @@ static void test_scene_mask_worker(void)
     assert(spa_scene_mask_worker_start(&g_worker, &blob, 1u, 0) == 0);
     assert(spa_stereo_upmix_init(&g_worker_state, &config) == SPA_STEREO_UPMIX_OK);
     worker_counters_reset();
-    worker_drive(g_output_b, 768, 8, 0);
-    worker_wait_completed(&stats);
+    worker_drive(g_output_b, 768, 1, 0);
+    spa_scene_mask_worker_get_stats(&g_worker, &stats);
     assert(stats.submitted == g_worker_boundaries);
     assert(stats.completed == stats.submitted);             /* no job lost */
     assert(stats.busy == 0 && stats.stale_discarded == 0);
@@ -820,8 +819,8 @@ static void test_scene_mask_worker(void)
     /* reset(): a new generation, the net re-primes, rows come again */
     assert(spa_stereo_upmix_reset(&g_worker_state) == SPA_STEREO_UPMIX_OK);
     worker_counters_reset();
-    worker_drive(g_output_b, 768, 8, 0);
-    worker_wait_completed(&stats);
+    worker_drive(g_output_b, 768, 1, 0);
+    spa_scene_mask_worker_get_stats(&g_worker, &stats);
     assert(stats.resets >= 2u);
     assert(stats.busy == 0);
     assert(g_worker_rows >= 1u && g_worker_first_row_boundary >= 4u);

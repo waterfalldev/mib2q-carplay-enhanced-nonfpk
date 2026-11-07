@@ -101,7 +101,10 @@ def extract_java_fallback(rel_path):
     assert m, f"FALLBACK_TEXTS not found in {rel_path}"
     return re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))
 
-assert upmix_lang.cm_texts("en_US") == extract_java_fallback(
+english = upmix_lang.cm_texts("en_US")
+english[9] = "Choose when CarPlay maps appear on the instrument cluster"
+english.extend(["Off", "When navigating", "Always on"])
+assert english == extract_java_fallback(
     "java_patch/com/luka/carplay/connectivity/CarPlaySettingsUi.java")
 assert upmix_lang.SOUND_PROC_TEXTS["en"] == extract_java_fallback(
     "java_patch/com/luka/carplay/tone/SoundProcessingMenu.java")

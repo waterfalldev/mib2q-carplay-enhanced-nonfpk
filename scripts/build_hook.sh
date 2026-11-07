@@ -2,23 +2,23 @@
 # Build the unified CarPlay LD_PRELOAD hook (libcarplay_hook.so + libcarplay_apac.so)
 # for QNX/ARMv7 in Docker.
 #
-# By default builds the unified wired + wireless + audio production hook into
+# With HOOK_WIRELESS=1 this builds the unified wired + wireless hook into
 # build/wireless/ (every wireless path stays inert unless CARPLAY_DIO_OWNER_MODE=wireless).
-# Pass HOOK_WIRELESS=0 for a wired-only diagnostic/development build (build/unprotected/).
+# The fork defaults to the wired build in build/unprotected/.
 #
-#   ./scripts/build_hook.sh                        # unified wired + wireless hook
-#   HOOK_WIRELESS=0 ./scripts/build_hook.sh        # wired-only dev build
+#   ./scripts/build_hook.sh                        # wired hook for the installer
+#   HOOK_WIRELESS=1 ./scripts/build_hook.sh        # unified wired + wireless hook
 #   QNX_TOOLCHAIN_VARIANT=8.5 ./scripts/build_hook.sh
 #   AUDIO_STATE_TRACE=1 ./scripts/build_hook.sh    # compact lifecycle trace only
 #   ALTSCREEN_PACE_TRACE=1 ./scripts/build_hook.sh # stream-111 timing only
 #   LOG_RGD_PACKET_RAW=1 ./scripts/build_hook.sh   # raw RGD logging
-#   HOOK_AUDIO=0 ./scripts/build_hook.sh           # no type-103 audio module
+#   HOOK_AUDIO=1 ./scripts/build_hook.sh           # add upstream's type-103 audio module
 set -e
 [ "$#" -eq 0 ] || { echo "usage: ./scripts/build_hook.sh"; exit 2; }
 
 . "$(cd "$(dirname "$0")" && pwd)/build_hook_common.sh"
 
-HOOK_WIRELESS="${HOOK_WIRELESS:-1}"
+HOOK_WIRELESS="${HOOK_WIRELESS:-0}"
 if [ -z "${OUTDIR_REL:-}" ]; then
     if [ "$HOOK_WIRELESS" = "1" ]; then
         OUTDIR_REL=build/wireless
