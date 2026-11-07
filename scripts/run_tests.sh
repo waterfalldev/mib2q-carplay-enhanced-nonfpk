@@ -573,7 +573,6 @@ printf '%s\n' "$out" | tail -1
 
 
 printf '%-32s ' java_variants_link_test
-bash scripts/build_java.sh > /dev/null
 bash scripts/audit_java_variants.sh
 
 printf '%-32s ' binpatch_test
