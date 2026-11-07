@@ -7,8 +7,27 @@
 set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
+HOST_SAN=address,undefined
+if [ "$(cat /proc/sys/vm/mmap_rnd_bits 2>/dev/null || echo 0)" -gt 28 ]; then
+    HOST_SAN=undefined
+    echo 'ASan disabled for host tests: vm.mmap_rnd_bits > 28; UBSan remains enabled'
+fi
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
+# Linux hosts: expose the GNU extensions macOS has by default, link libdl, and keep
+# gcc's C99 -pedantic array-qualifier rule (gone in C2x, never in clang) a warning,
+# for this script and every test script it runs.
+if [ "$(uname)" != Darwin ]; then
+    REAL_CC=$(command -v cc)
+    mkdir -p "$OUT/bin"
+    cat > "$OUT/bin/cc" <<EOF_CC
+#!/bin/sh
+case " \$* " in *" -c "*|*" -E "*|*" -S "*) exec $REAL_CC -D_GNU_SOURCE= -Wno-error=pedantic "\$@" ;; esac
+exec $REAL_CC -D_GNU_SOURCE= -Wno-error=pedantic "\$@" -ldl
+EOF_CC
+    chmod +x "$OUT/bin/cc"
+    PATH="$OUT/bin:$PATH"; export PATH
+fi
 
 printf '%-32s ' spatial_downmix_test
 cc -std=c99 -O2 -Wall -Wextra -Werror -Ihook \
@@ -68,12 +87,12 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic \
 "$OUT/wireless_health"
 
 printf '%-32s ' wireless_now_playing_test
-cc -std=c99 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+cc -std=c99 -O1 -Wall -Wextra -Werror -fsanitize=$HOST_SAN \
     wireless/receiver_bridge/test_now_playing.c -o "$OUT/now_playing"
 "$OUT/now_playing"
 
 printf '%-32s ' airplay_listener_test
-cc -std=c99 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined \
+cc -std=c99 -O1 -Wall -Wextra -Werror -fsanitize=$HOST_SAN \
     wireless/receiver_bridge/test_airplay_listener.c -o "$OUT/airplay_listener"
 "$OUT/airplay_listener"
 
@@ -117,14 +136,14 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -Ihook \
 "$OUT/coverart_safety"
 
 printf '%-32s ' wireless_semantic_test
-cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=$HOST_SAN \
     wireless/receiver_bridge/test_semantic_delivery.c -o "$OUT/semantic_delivery"
 "$OUT/semantic_delivery"
-cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=$HOST_SAN \
     wireless/receiver_bridge/test_si_state_publisher.c -lpthread -o "$OUT/si_state_publisher"
 "$OUT/si_state_publisher"
 if [ "$(uname)" = Darwin ]; then SEM_STRIP=-Wl,-dead_strip; else SEM_STRIP=-Wl,--gc-sections; fi
-cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=$HOST_SAN \
     -ffunction-sections -fdata-sections \
     tests/wireless_iap2_semantic_test.c hook/coverart/coverart_stream.c \
     hook/framework/iap2_protocol.c -lpthread $SEM_STRIP -o "$OUT/wireless_semantic"
@@ -231,7 +250,7 @@ cc -std=gnu99 -O1 -Wall -Wextra -Werror \
 "$OUT/coverart_pipeline"
 
 printf '%-32s ' altscreen_maps_profile_test
-cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+cc -std=gnu99 -O1 -g -Wall -Wextra -Werror -fsanitize=$HOST_SAN \
     tests/altscreen_maps_profile_test.c -o "$OUT/alt_maps_profile"
 "$OUT/alt_maps_profile"
 
@@ -325,6 +344,16 @@ cc -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function \
     tests/maneuver_surface_test.c "$ALT_DEAD_STRIP" -lpthread -lm -o "$OUT/maneuver_surface"
 "$OUT/maneuver_surface"
 
+printf '%-32s ' frame_pacer_test
+cc -std=c99 -O1 -Wall -Wextra -Werror -pedantic -Wno-unused-function \
+    -Imaneuver_render tests/frame_pacer_test.c -o "$OUT/frame_pacer"
+"$OUT/frame_pacer"
+
+printf '%-32s ' frame_profile_test
+cc -std=c99 -O1 -Wall -Wextra -Werror -pedantic -Wno-unused-function \
+    -Imaneuver_render tests/frame_profile_test.c -o "$OUT/frame_profile"
+"$OUT/frame_profile"
+
 printf '%-32s ' maneuver_reroute_clear
 bash scripts/test_maneuver_reroute.sh
 
@@ -336,6 +365,38 @@ cc -std=c99 -O1 -Wall -Wextra -Werror -Wno-unused-variable -Wno-unused-function 
     -DENABLE_LOGGING=0 -Ihook tests/rgd_tlv_test.c hook/routeguidance/rgd_tlv.c \
     -o "$OUT/rgd_tlv"
 "$OUT/rgd_tlv"
+
+printf '%-32s ' rgd_start_burst_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter \
+    -Wno-unused-variable -Wno-unused-but-set-variable -DENABLE_LOGGING=0 -Ihook -Ihook/framework -Itests \
+    tests/rgd_start_burst_test.c hook/routeguidance/rgd_tlv.c hook/framework/iap2_protocol.c \
+    -lpthread -o "$OUT/rgd_start_burst"
+"$OUT/rgd_start_burst"
+
+# The MOST map: its stream-111 receiver and the frame ring to the renderer's decoder.
+if [ "$(uname)" = Darwin ]; then RT_LIB=; else RT_LIB=-lrt; fi
+printf '%-32s ' most_map_hook_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -DENABLE_LOGGING=0 \
+    -DALT_SHOW_UI_DELAY_MS=10 -DALT_NIGHT_TOGGLE_MS=10 -DALT_HOLD_CONNECT_MS=400 "-DCVR_SHM_NAME=\"/cr_cluster_video_test$$\"" \
+    -Ihook -Icommon tests/most_map_hook_test.c hook/mostmap/most_map_hook.c hook/mostmap/cflite.c \
+    -rdynamic -lpthread $RT_LIB -o "$OUT/most_map_hook"
+"$OUT/most_map_hook"
+
+printf '%-32s ' cluster_video_ring_test
+cc -std=gnu99 -O2 -Wall -Wextra -Werror -DCVR_DATA_BYTES='(1u << 16)' \
+    "-DCVR_SHM_NAME=\"/cr_cluster_video_ring$$\"" -Icommon -Itests tests/cluster_video_ring_test.c \
+    -lpthread $RT_LIB -o "$OUT/cluster_video_ring"
+"$OUT/cluster_video_ring"
+
+printf '%-32s ' cluster_video_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror "-DCVR_SHM_NAME=\"/cr_cluster_video_reader$$\"" \
+    -Icommon -Itests tests/cluster_video_test.c -lpthread $RT_LIB -o "$OUT/cluster_video"
+"$OUT/cluster_video"
+
+printf '%-32s ' cluster_decoder_test
+cc -std=gnu99 -O1 -Wall -Wextra -Werror -Itests -Icommon tests/cluster_decoder_test.c \
+    -rdynamic -lpthread $RT_LIB -o "$OUT/cluster_decoder"
+"$OUT/cluster_decoder"
 
 printf '%-32s ' tel_hook_test
 cc -std=c99 -D_POSIX_C_SOURCE=200809L -O1 -Wall -Wextra -Werror -Wno-unused-function \
@@ -534,12 +595,7 @@ printf '%-32s ' upmix_lang_test
 out=$(python3 -I tests/upmix_lang_test.py) || { echo "$out"; exit 1; }
 printf '%s\n' "$out" | tail -1
 
-
-
-
-
 printf '%-32s ' java_variants_link_test
-bash scripts/build_java.sh > /dev/null
 bash scripts/audit_java_variants.sh
 
 printf '%-32s ' binpatch_test
@@ -549,7 +605,11 @@ python3 -m unittest discover -s tests -p test_airplay_profile.py
 printf '%-32s ' airplay_layout_test
 bash scripts/test_airplay_layout.sh
 printf '%-32s ' network_patcher_test
-python3 -m unittest discover -s tests -p test_network_patcher.py
+if [ -f deploy/wifi/runtime/driver.so ] && [ -f deploy/wifi/runtime/stock.so ]; then
+    python3 -m unittest discover -s tests -p test_network_patcher.py
+else
+    echo 'SKIP (Wi-Fi packaging needs stock binaries excluded from this fork)'
+fi
 
 
 printf '%-32s ' supervisor_lifecycle_test

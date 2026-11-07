@@ -145,7 +145,7 @@ static void ensure_cond_init(void) {
     pthread_once(&g_cond_once, init_cond_once);
 }
 
-static void deadline_after_ms(struct timespec* ts, int ms) {
+static void applinks_deadline_after_ms(struct timespec* ts, int ms) {
     ensure_cond_init();
     clock_gettime(g_cond_clock, ts);
     ts->tv_sec += ms / 1000;
@@ -1143,7 +1143,7 @@ static void* icon_worker_main(void* arg) {
         if (g_retry_start && g_retry_start_left > 0) {
             uint32_t rgen = g_retry_start_gen;
             struct timespec dl;
-            deadline_after_ms(&dl, START_RETRY_DELAY_MS);
+            applinks_deadline_after_ms(&dl, START_RETRY_DELAY_MS);
             pthread_cond_timedwait(&g_cond, &g_lock, &dl);
             if (g_worker_shutdown || !g_retry_start || g_session_gen != rgen || !g_identified_links) {
                 g_retry_start = false;
@@ -1189,7 +1189,7 @@ static void* icon_worker_main(void* arg) {
         size_t n = applinks_build_request_icon(msg, sizeof(msg), req.bundle);
         if (n > 0 && hook_inject_message(IAP2_MSG_APPLINKS_REQUEST_ICONS, msg, n) == HOOK_OK) {
             struct timespec dl;
-            deadline_after_ms(&dl, ICON_WAIT_TIMEOUT_MS);
+            applinks_deadline_after_ms(&dl, ICON_WAIT_TIMEOUT_MS);
             pthread_mutex_lock(&g_lock);
             while (!g_worker_shutdown && g_inflight && !g_inflight_done &&
                    g_session_gen == gen && !g_pending_cat_dirty) {
@@ -1636,7 +1636,7 @@ static void applinks_shutdown(void) {
     pthread_cond_broadcast(&g_cond);
     if (g_worker_started) {
         struct timespec dl;
-        deadline_after_ms(&dl, ICON_DRAIN_WAIT_MS);
+        applinks_deadline_after_ms(&dl, ICON_DRAIN_WAIT_MS);
         while (!g_worker_exited) {
             if (pthread_cond_timedwait(&g_cond, &g_lock, &dl) == ETIMEDOUT) break;
         }

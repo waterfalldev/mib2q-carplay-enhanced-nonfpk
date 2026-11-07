@@ -3130,6 +3130,14 @@ HOOK_EXPORT int AirPlayReceiverSessionSetNightMode(void *session, uint8_t night,
         pthread_mutex_unlock(&advert_lock);
     }
     rc = fn(session, night_val, completion, context);
+    if (rc == 0 && session && hook_cluster_is_most()) {
+        size_t count = hook_framework_module_count();
+        for (size_t i = 0; i < count; ++i) {
+            const hook_module_def_t *def = hook_framework_module_at(i);
+            if (def && def->airplay.on_night_mode) def->airplay.on_night_mode(session, night_val);
+        }
+        return rc;
+    }
     if (rc == 0 && session != NULL) {
         uint32_t gen = alt_generation_for_session(session);
         if (gen != 0) {
@@ -3481,15 +3489,19 @@ static void altscreen_shutdown(void)
     altav_shutdown();
 }
 
+/* A map-over-MOST cluster takes the phone's map through hook/mostmap instead. */
+/* Upstream's altScreen is the Virtual Cockpit's: a MOST cluster takes the mostmap module, an
+ * RGI-only cluster has no map display.  Unknown coding keeps it, so a VC never loses it. */
+static int altscreen_enabled(void) { return !hook_cluster_is_most() && !hook_cluster_is_rgi(); }
+
 /* AltScreen selects the Maps source-rate profile in iAP2 Identify, then
  * enables the feature in the SETUP response, publishes the two-display
  * contract in /info, and owns the
- * type-111 receiver that TearDown must stop.
- * AirPlayReceiverSessionSetNightMode stays interposed here — it has exactly one
- * consumer, so it needs no framework seam. */
+ * type-111 receiver that TearDown must stop. */
 const hook_module_def_t altscreen_module_def = {
     .name = "altscreen",
     .priority = HOOK_PRIORITY_NORMAL,
+    .enabled = altscreen_enabled,
     .on_identify = alt_maps_profile_identify,
     .on_init = altscreen_init,
     .on_shutdown = altscreen_shutdown,
@@ -3497,6 +3509,6 @@ const hook_module_def_t altscreen_module_def = {
         .on_setup_response = alt_on_setup_response,
         .on_server_info = alt_on_server_info,
         .on_teardown = alt_on_teardown,
-        .on_control = alt_on_control
+        .on_control = alt_on_control,
     }
 };

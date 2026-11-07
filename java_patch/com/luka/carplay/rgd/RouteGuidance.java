@@ -234,13 +234,7 @@ public class RouteGuidance implements CarplayBus.Listener {
         public void clearAllManeuverSlots() {
             for (int i = 0; i < MAX_MANEUVERS; i++) {
                 clearManeuverSlot(i);
-                lgIndex[i] = -1;
-                lgLanePositions[i] = null;
-                lgLaneCount[i] = -1;
-                lgLaneComplete[i] = -1;
-                lgLaneDirections[i] = null;
-                lgLaneStatus[i] = null;
-                lgLaneAngles[i] = null;
+                clearLaneSlot(i);
             }
         }
 
@@ -261,6 +255,21 @@ public class RouteGuidance implements CarplayBus.Listener {
             laneGuidanceShowing = -1;
             laneGuidanceIndex = -1;
             markAllDirtyForReplay();
+        }
+
+        /** Empty one lane-guidance cache slot; true if it held anything. */
+        public boolean clearLaneSlot(int i) {
+            boolean had = lgIndex[i] != -1 || lgLaneCount[i] != -1 || lgLaneComplete[i] != -1
+                || lgLanePositions[i] != null || lgLaneDirections[i] != null
+                || lgLaneStatus[i] != null || lgLaneAngles[i] != null;
+            lgIndex[i] = -1;
+            lgLanePositions[i] = null;
+            lgLaneCount[i] = -1;
+            lgLaneComplete[i] = -1;
+            lgLaneDirections[i] = null;
+            lgLaneStatus[i] = null;
+            lgLaneAngles[i] = null;
+            return had;
         }
 
         /** Reset a reassigned maneuver without touching independent lane events. */
@@ -1232,6 +1241,14 @@ public class RouteGuidance implements CarplayBus.Listener {
             }
         }
 
+        /* lane_slots names every lane-guidance slot that holds lanes; the rest are empty.
+         * Each snapshot carries it, so a frame lost on the bus cannot strand stale lanes. */
+        if (d.has("lane_slots")) {
+            long held = d.num64("lane_slots", 0);
+            for (int i = 0; i < MAX_MANEUVERS; i++)
+                if ((held & (1L << i)) == 0 && state.clearLaneSlot(i))
+                    state.markDirty(State.DIRTY_LANE_GUIDANCE);
+        }
         /* Parse lane-guidance cache lg0_, lg1_, ... */
         for (int i = 0; i < MAX_MANEUVERS; i++) {
             String p = "lg" + i + "_";

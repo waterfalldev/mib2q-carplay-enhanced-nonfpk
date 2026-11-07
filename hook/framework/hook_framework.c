@@ -21,6 +21,7 @@
 
 DEFINE_LOG_MODULE(HOOK);
 
+#if HOOK_WIRELESS
 #include "../wireless/iap2_semantic.h"
 #define SEMANTIC_QUEUE_CAP 64u
 static pthread_mutex_t semantic_rx=PTHREAD_MUTEX_INITIALIZER;
@@ -61,6 +62,7 @@ static hook_result_t semantic_send(const uint8_t *frame,size_t size) {
     memcpy(semantic_queue[i].bytes,frame,size);semantic_queue[i].length=size;++semantic_count;
     pthread_mutex_unlock(&semantic_tx);return HOOK_OK;
 }
+#endif
 
 #define MAX_MODULES 24
 #define INJECT_QUEUE_CAPACITY 16
@@ -189,12 +191,21 @@ static void ensure_fw_lock_init(void) {
  * constructors reached LOG_INFO, whose lazy logger created a pthread while
  * ldqnx still owned the loader lock.  Register modules only after a real
  * Cinemo call proves that dio_manager and all dependencies are live. */
+/* Which table entries were initialised; on_shutdown runs for those only. */
+#define MAX_TABLE_MODULES 32
+static unsigned char g_module_live[MAX_TABLE_MODULES];
+
 static void init_modules_once(void) {
     size_t i;
-    for (i = 0; i < hook_module_table_count; i++) {
+    for (i = 0; i < hook_module_table_count && i < MAX_TABLE_MODULES; i++) {
         const hook_module_def_t* def = hook_module_table[i];
         if (!def) continue;
+        if (def->enabled && !def->enabled()) {
+            LOG_INFO(LOG_MODULE, "module %s does not apply to this car", def->name);
+            continue;
+        }
         hook_framework_register_module(def);
+        g_module_live[i] = 1;
         if (def->on_init) def->on_init();
     }
 }
@@ -206,6 +217,7 @@ static void shutdown_modules(void) {
     size_t i;
     for (i = hook_module_table_count; i-- > 0;) {
         const hook_module_def_t* def = hook_module_table[i];
+        if (i >= MAX_TABLE_MODULES || !g_module_live[i]) continue;
         if (def && def->on_shutdown) def->on_shutdown();
     }
 }
@@ -601,7 +613,9 @@ void hook_note_ncm_carrier(const char* stage) {
     bool is_transport;
 
     if (!stage) return;
+#if HOOK_WIRELESS
     if (cp_dio_owner_is_wireless()) return;
+#endif
     is_transport = (strcmp(stage, "transport") == 0);
     if (is_transport) {
         if ((!g_fw.ctx.identify_accepted && !g_fw.ctx.auth_done) ||
@@ -871,6 +885,7 @@ void hook_framework_shutdown(void) {
     memset(&g_fw.ctx.inject, 0, sizeof(g_fw.ctx.inject));
     pthread_mutex_unlock(&g_fw.lock);
 
+#if HOOK_WIRELESS
     /* Fence in-flight wireless semantic / NMEA callbacks before tearing down modules. */
     pthread_mutex_lock(&semantic_rx);
     pthread_mutex_lock(&semantic_tx);
@@ -879,6 +894,7 @@ void hook_framework_shutdown(void) {
     semantic_location = 0;
     pthread_mutex_unlock(&semantic_tx);
     pthread_mutex_unlock(&semantic_rx);
+#endif
 
     notify_state(HOOK_EVENT_SHUTDOWN, NULL);
     if ((g_fw.ctx.identify_accepted || g_fw.ctx.auth_done) &&
@@ -1003,7 +1019,9 @@ hook_result_t hook_inject_frame(const uint8_t* frame, size_t frame_len) {
         read_be16(frame + 2) != frame_len)
         return HOOK_ERR_PARAM;
     if (!g_fw.initialized || g_fw.shutting_down) return HOOK_ERR_INIT;
+#if HOOK_WIRELESS
     if(cp_dio_owner_is_wireless())return semantic_send(frame,frame_len);
+#endif
 
     resolve_functions();
     if (!g_fw.real_iap_send_iap2 || !g_fw.real_iap_addref || !g_fw.real_iap_release)
@@ -1174,6 +1192,7 @@ HOOK_EXPORT int _ZN14NmeIAP2Message6DecodeEPKhi(void* self, const uint8_t* buf, 
         .offset = 0,
         .frame_len = frame_len,
         .msgid = msgid,
+        .data = buf,
         .payload = (frame_len > 6) ? (buf + 6) : NULL,
         .payload_len = (frame_len > 6) ? (frame_len - 6) : 0
     };
@@ -1244,6 +1263,7 @@ HOOK_EXPORT int _ZNK14NmeIAP2Message6EncodeER8NmeArrayIhE(const void* self, void
         .offset = 0,
         .frame_len = read_be16(data + 2),
         .msgid = (uint16_t)msgid,
+        .data = data,
         .payload = (len > 6) ? (data + 6) : NULL,
         .payload_len = (len > 6) ? (len - 6) : 0
     };
@@ -1360,6 +1380,7 @@ HOOK_EXPORT int _ZN12NmeTransport4RecvER8NmeArrayIhE(void* self, void* out_array
  * dio_manager's dlopen/link, before dio has initialised itself.  Every hooked Cinemo/NME
  * boundary lazily calls hook_framework_init() on its first invocation, so all hook-owned
  * work starts on the first real iAP2 call. */
+#if HOOK_WIRELESS
 HOOK_EXPORT int wireless_iap2_receive(unsigned kind,const uint8_t *data,size_t size) {
     if(!cp_dio_owner_is_wireless()||!getenv("CP_SI_EPOCH")||!data||!size||size>8191||
        (kind==CP_IAP2_BEGIN&&size>4096)||kind>CP_IAP2_FILE)return -1;
@@ -1461,7 +1482,29 @@ HOOK_EXPORT int wireless_iap2_nmea(const char *sentence,size_t length) {
     }
     pthread_mutex_unlock(&semantic_rx);return result;
 }
+#endif
 __attribute__((destructor))
 static void hook_lib_fini(void) {
     hook_framework_shutdown();
 }
+
+/* Java (ClusterPlatform) writes the coding at boot, long before dio_manager starts for a
+ * phone.  Read once: a file that appears later does not move modules between cars.
+ * 0 nothing published, 1 "most", 2 "rgi", 3 anything else ("vc"). */
+static int cluster_platform(void) {
+    static int cached = -1;
+    char text[8] = {0};
+    int fd;
+    if (cached >= 0) return cached;
+    cached = 0;
+    fd = open("/tmp/carplay_cluster_platform", O_RDONLY);
+    if (fd >= 0) {
+        if (read(fd, text, sizeof(text) - 1) > 0)
+            cached = !strncmp(text, "most", 4) ? 1 : !strncmp(text, "rgi", 3) ? 2 : 3;
+        close(fd);
+    }
+    return cached;
+}
+
+int hook_cluster_is_most(void) { return cluster_platform() == 1; }
+int hook_cluster_is_rgi(void) { return cluster_platform() == 2; }
