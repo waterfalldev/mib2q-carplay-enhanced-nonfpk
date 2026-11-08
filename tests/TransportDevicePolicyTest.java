@@ -1,5 +1,6 @@
 import com.luka.carplay.connectivity.CarPlaySettingsUi;
 import com.luka.carplay.connectivity.SmartphoneTransportIcons;
+import com.luka.carplay.core.Features;
 import com.luka.carplay.core.TransportDevicePolicy;
 import de.audi.app.terminalmode.*;
 import de.audi.app.terminalmode.device.*;
@@ -393,6 +394,8 @@ public final class TransportDevicePolicyTest {
                       "offline persisted wireless phone showed USB icon instead of Wi-Fi");
 
                 CarPlaySettingsUi.selectWirelessCarPlay(1);
+                check(CarPlaySettingsUi.isWirelessCarPlayEnabled() == Features.WIRELESS,
+                      "saved preference overrode the build's wireless feature flag");
                 TMDevice knownPhone = phone("bt:EF:BC:CD:4C:0F:84");
                 TMDevice knownLower = phone("bt:ef:bc:cd:4c:0f:84");
                 TMDevice knownHashedPhone = phone(knownHash);
@@ -408,24 +411,26 @@ public final class TransportDevicePolicyTest {
                 nh.readyForActivation(knownLower);
                 nh.readyForActivation(knownHashedPhone);
                 nh.readyForActivation(known2HashedPhone);
-                check(popupAccepts[0] == 2, "known wireless phone (raw or SI MD5 hash) still flashed NewDeviceHMIHandler popup");
+                int knownPopupCount = Features.WIRELESS ? 2 : 6;
+                check(popupAccepts[0] == knownPopupCount,
+                      "known wireless phone ignored the build's popup policy");
 
                 nh.readyForActivation(unknownPhone);
-                check(popupAccepts[0] == 3, "unknown wireless phone wrongly suppressed NewDeviceHMIHandler popup");
+                check(popupAccepts[0] == knownPopupCount + 1, "unknown wireless phone wrongly suppressed NewDeviceHMIHandler popup");
 
                 nh.readyForActivation(unknownHashedPhone);
-                check(popupAccepts[0] == 4, "unknown hashed wireless phone wrongly suppressed NewDeviceHMIHandler popup");
+                check(popupAccepts[0] == knownPopupCount + 2, "unknown hashed wireless phone wrongly suppressed NewDeviceHMIHandler popup");
 
                 nh.readyForActivation(deniedPhone);
-                check(popupAccepts[0] == 5, "denied wireless phone wrongly suppressed NewDeviceHMIHandler popup");
+                check(popupAccepts[0] == knownPopupCount + 3, "denied wireless phone wrongly suppressed NewDeviceHMIHandler popup");
 
                 nh.readyForActivation(deniedHashedPhone);
-                check(popupAccepts[0] == 6, "denied hashed wireless phone wrongly suppressed NewDeviceHMIHandler popup");
+                check(popupAccepts[0] == knownPopupCount + 4, "denied hashed wireless phone wrongly suppressed NewDeviceHMIHandler popup");
 
                 // Wireless CarPlay = OFF does not suppress via known wireless list
                 CarPlaySettingsUi.selectWirelessCarPlay(0);
                 nh.readyForActivation(knownHashedPhone);
-                check(popupAccepts[0] == 7, "wireless=0 wrongly suppressed popup via known list");
+                check(popupAccepts[0] == knownPopupCount + 5, "wireless=0 wrongly suppressed popup via known list");
                 CarPlaySettingsUi.selectWirelessCarPlay(1);
 
                 // AutomaticDeviceActivator First-Connected-Wins is unaffected by known= roster!
@@ -445,8 +450,9 @@ public final class TransportDevicePolicyTest {
     static void consentAndPersistence() throws Exception {
         Fixture f=new Fixture(phone("wireless-hash"));
         f.popup(Generics.newArrayList(new TMDevice[]{f.device}));
-        check(f.remember()==1,"wireless popup not default remembered");
+        check(f.remember() == (Features.WIRELESS ? 1 : 0), "wireless Remember default ignored the build configuration");
         f.disclaimer();
+        f.values.put(3200034, 1); // Explicitly opt in before testing stock persistence.
         check(f.device.userAcceptState()==TMDevice.UserAcceptState.INITIAL && f.activates==0,"discovery manufactured consent");
         f.press(true); // Actual unmodified stock Yes consumer and control jobs.
         TMDevice restored=persist(f.device);

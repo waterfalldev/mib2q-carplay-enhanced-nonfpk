@@ -13,7 +13,8 @@
  * (maneuver_render's scene) and MAP 72 -> 82 = {99} (the phone's cluster map, decoded by the
  * renderer).  CarPlay route guidance requests the arrows (setActive); it, or the phone owning
  * CarPlay navigation (setNavigationOwner), requests the MAP view while the phone's cluster
- * stream is live (setMapLive, from ClusterVideo).  The MOST
+ * stream is live (setMapLive, from ClusterVideo). Always on also requests MAP outside
+ * navigation; Off never requests it. The MOST
  * encoder streams that leading displayable as-is at the stock source's size (KDK 20: 800x252,
  * MAP 33: 800x298 on this car), so the renderer is asked to make its window exactly that size
  * (25 Sept 2026: a 328x181 window streamed blank).  Everything else stays stock:
@@ -46,6 +47,7 @@
 package com.luka.carplay.cluster;
 
 import com.luka.carplay.framework.Log;
+import com.luka.carplay.connectivity.CarPlaySettingsUi;
 import de.audi.tghu.fwhmi.IDisplayManagerKombiControl;
 
 public final class MostPresentation {
@@ -245,8 +247,15 @@ public final class MostPresentation {
         }
     }
 
+    /** MMI map toggle: re-evaluate the current stream without waiting for phone events. */
+    public static void onSettingsChanged() {
+        synchronized (REQUESTS) {
+            setMapRequested(mapWanted());
+        }
+    }
+
     private static boolean mapWanted() {
-        return (guiding || navOwner == NAV_OWNER_PHONE) && mapLive;
+        return mapLive && CarPlaySettingsUi.isMostMapEnabled(guiding || navOwner == NAV_OWNER_PHONE);
     }
 
     private static void setMapRequested(boolean on) {
