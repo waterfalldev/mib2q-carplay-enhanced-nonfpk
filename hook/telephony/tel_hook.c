@@ -207,7 +207,11 @@ bool tel_parse_list_update(const uint8_t* payload, size_t len, tel_lists_t* out)
 
 static void merge_list(tel_list_t* last, const tel_list_t* upd) {
     size_t i;
-    if (upd->count_set) last->n = upd->count < TEL_LIST_MAX ? upd->count : TEL_LIST_MAX;
+    if (upd->count_set) {
+        last->count_set = true;
+        last->count = upd->count;
+        last->n = upd->count < TEL_LIST_MAX ? upd->count : TEL_LIST_MAX;
+    }
     for (i = 0; i < upd->n; i++) {
         size_t at = upd->e[i].index;
         if (at >= TEL_LIST_MAX) continue;
@@ -609,6 +613,8 @@ static void update_list_pending(tel_list_pending_t* p, const tel_list_t* u, uint
 static void emit_lists_locked(void) {
     bus_text_builder_t b;
     if (bus_text_begin_heap(&b, "telephony", BUS_TEXT_BUILDER_DEFAULT_CAP * 8) == HOOK_OK) {
+        /* Distinguish an empty phone history from the reset sent before iOS replies. */
+        if (!tel_last.recents.n && tel_last.recents.count_set) bus_text_bool(&b, "r.empty", true);
         add_list(&b, "r", tel_last.recents.e, tel_last.recents.n, true);
         add_list(&b, "f", tel_last.favorites.e, tel_last.favorites.n, false);
         bus_send_text(EVT_TEL_LISTS, BUS_FLAG_STICKY, &b);

@@ -8,6 +8,7 @@
  * phone on without SIM), and the call functions 22/23/24 carry CarPlay's calls from
  * DSICarplay.updateCallState.  Stock's values for the gated functions are cached and
  * replayed when the gate goes off.  Every other method passes straight through.
+ * CarPlay reports no SIM lock and retains the car modem's packet data type.
  *
  * VC actions (accept, hangup, hold/resume/swap, dial, mic mute) come back through
  * GatedPhoneListener and go to hook/telephony (iAP2 AcceptCall, EndCall,
@@ -40,6 +41,8 @@ public class GatedPhoneService implements CombiBAPServicePhone {
 
     private static final int MCT_HFP = 3, MCT_APPLE_LINK = 5;
     private static final int TEL_STATE_PHONE_ON_NO_SIM = 15;
+    private static final int LOCK_STATE_NO_LOCK = 0;
+    private static final int PACKET_DATA_UNKNOWN = 255;
     private static final int SLOTS = 7;
     private static final int NO_DURATION = CALL_DURATION_NOT_AVAILABLE;
 
@@ -146,6 +149,8 @@ public class GatedPhoneService implements CombiBAPServicePhone {
     private CombiBAPCallStackEntry[] stockRecents;
     private CombiBAPFavoriteNumberEntry[] stockFavorites;
     private boolean haveStockMute, stockMute;
+    private boolean haveStockLock;
+    private int stockLock;
     private int stockSignal = -1, stockRegState, stockNetType, stockDataType;
     private boolean haveStockRegState, haveStockProvider, haveStockMissed;
     private int stockProvNameValid, stockProvIdValid, stockMissedCalls, stockMissedNumbers;
@@ -157,8 +162,9 @@ public class GatedPhoneService implements CombiBAPServicePhone {
     private String carrier = "";
     /* iPhone battery 0..100 from PowerUpdate, -1 = not reported. */
     private int batteryPct = -1, loggedBatteryPct = -2;
-    /* Missed-call indication: unreturned missed calls newer than the last VC reset. */
-    private long missedResetTs, newestRecentTs;   /* phone clock, s */
+    // Phone time. -1 waits for history, 0 means the phone confirmed an empty list.
+    private long missedResetTs = -1L, newestRecentTs;
+    private TelAdbEntryStruct missedResetGroup;
     private int missedCalls, missedNumbers;
 
     /* CarPlay recents/favorites from hook/telephony (iAP2 ListUpdate) and our mic mute. */
@@ -264,7 +270,8 @@ public class GatedPhoneService implements CombiBAPServicePhone {
 
         missedCalls = 0;
         missedNumbers = 0;
-        missedResetTs = 0L;
+        missedResetTs = -1L;
+        missedResetGroup = null;
         newestRecentTs = 0L;
         signalPct = 0;
         regState = 0;
@@ -365,7 +372,7 @@ public class GatedPhoneService implements CombiBAPServicePhone {
                 break;
             }
             case ACT_RESET_MISSED:
-                missedResetTs = newestRecentTs;   /* phone clock: HU and phone clocks may differ */
+                if (missedResetTs >= 0) markRecentsSeen();
                 missedCalls = missedNumbers = 0;
                 real.updateMissedCallIndication(0, 0);
                 result = RESULT_OK;
@@ -644,7 +651,6 @@ public class GatedPhoneService implements CombiBAPServicePhone {
             gated = carplay;
             final int seq = ++gateSeq;
             Log.i(TAG, "cluster phone tab " + (gated ? "-> CarPlay calls" : "-> stock"));
-            GatedAddressBook.setCarPlay(gated);                /* Directory: no phonebook */
             if (gated) {
                 publishCarPlay();
             } else {
@@ -701,14 +707,21 @@ public class GatedPhoneService implements CombiBAPServicePhone {
         if (!gated) real.updateMicMuteState(m);
     }
 
+    public synchronized void updateLockState(int l) {
+        haveStockLock = true; stockLock = l;
+        if (!gated) real.updateLockState(l);
+    }
+
     public synchronized void updateSignalQuality(int q) {
         stockSignal = q;
         if (!gated) real.updateSignalQuality(q);
     }
 
     public synchronized void updateRegisterState(int reg, int net, int data) {
+        boolean dataChanged = !haveStockRegState || data != stockDataType;
         haveStockRegState = true; stockRegState = reg; stockNetType = net; stockDataType = data;
         if (!gated) real.updateRegisterState(reg, net, data);
+        else if (dataChanged) real.updateRegisterState(regState, 0, data);   /* the car's modem moved */
     }
 
     public synchronized void updateNetworkProvider(int nameValid, String name, int idValid, String id) {
@@ -747,28 +760,12 @@ public class GatedPhoneService implements CombiBAPServicePhone {
         recentRawNames = favoriteRawNames = new String[0];
     }
 
-    private synchronized void setLists(CarplayBus.Data d) {
+    synchronized void setLists(CarplayBus.Data d) {
         int rn = Math.max(0, d.num("r.n", 0)), fn = Math.max(0, d.num("f.n", 0));
         CombiBAPCallStackEntry[] r = new CombiBAPCallStackEntry[rn];
         String[] rDial = new String[rn], fDial = new String[fn];
         String[] rRaw = new String[rn], fRaw = new String[fn];
-        /* Missed calls at the top of the list (newest first), stopping at the first
-         * answered or dialed call or at the last VC reset: the unreturned ones. */
-        int mCalls = 0, mNumbers = 0;
-        boolean countingMissed = true;
-        for (int i = 0; i < rn; i++) {
-            if (!countingMissed) break;
-            long ts = d.num64("r." + i + ".ts", 0);
-            if (d.num("r." + i + ".type", -1) != 3 || (ts > 0 && ts <= missedResetTs)) {
-                countingMissed = false;
-            } else {
-                mNumbers++;
-                mCalls += Math.max(1, d.num("r." + i + ".occ", 1));
-            }
-        }
-        missedCalls = mCalls;
-        missedNumbers = mNumbers;
-        newestRecentTs = rn > 0 ? d.num64("r.0.ts", 0) : 0;
+        newestRecentTs = 0L;
         for (int i = 0; i < rn; i++) {
             /* iAP2 recents and favorites: param 1 = RemoteID (number), 2 = DisplayName,
              * which is the formatted number when there is no contact (accessoryd
@@ -781,8 +778,10 @@ public class GatedPhoneService implements CombiBAPServicePhone {
             String num = cleanNum.length() > 0 ? cleanNum : rawNum;
             int numType = bapNumberType(d.str("r." + i + ".lbl", ""));
             int occ = Math.max(0, d.num("r." + i + ".occ", 0));
+            long ts = d.num64("r." + i + ".ts", 0);
+            newestRecentTs = Math.max(newestRecentTs, ts);
             r[i] = recent(i, isNumber(name) ? "" : name, num, numType,
-                          callMode(d.num("r." + i + ".type", -1)), d.num64("r." + i + ".ts", 0), occ);
+                          callMode(d.num("r." + i + ".type", -1)), ts, occ);
         }
         CombiBAPFavoriteNumberEntry[] f = new CombiBAPFavoriteNumberEntry[fn];
         for (int i = 0; i < fn; i++) {
@@ -797,13 +796,58 @@ public class GatedPhoneService implements CombiBAPServicePhone {
             f[i] = new CombiBAPFavoriteNumberEntry(i, favName, num, numType);
         }
         recents = r;
+        updateMissedIndicator(d);
         favorites = f;
         recentDialNumbers = rDial;
         favoriteDialNumbers = fDial;
         recentRawNames = rRaw;
         favoriteRawNames = fRaw;
-        Log.i(TAG, "CarPlay lists: recents=" + rn + " favorites=" + fn);
         if (gated) publishLists();
+    }
+
+    private void markRecentsSeen() {
+        missedResetTs = Math.max(missedResetTs, newestRecentTs);
+        missedResetGroup = recents.length > 0 && recents[0].getCallMode() == CALLMODE_MISSED
+            ? recents[0].getCallStackEntry() : null;
+    }
+
+    private void updateMissedIndicator(CarplayBus.Data d) {
+        missedCalls = missedNumbers = 0;
+        if (recents.length == 0) {
+            missedResetTs = d.bool("r.empty", false) ? 0L : -1L;
+            missedResetGroup = null;
+            return;
+        }
+        if (missedResetTs < 0) {
+            if (allRecentsArrived(d, recents.length)) markRecentsSeen();
+            return;
+        }
+
+        // Only the uninterrupted run of newer missed calls counts. Undated rows cannot prove a new call.
+        for (int i = 0; i < recents.length; i++) {
+            if (recents[i].getCallMode() != CALLMODE_MISSED || d.num64("r." + i + ".ts", 0) <= missedResetTs) break;
+            missedCalls += Math.max(1, recents[i].getCallStackEntry().adbPhoneDataCount);
+            missedNumbers++;
+        }
+        // iOS can extend the last seen group instead of adding a new row.
+        if (missedNumbers > 0 && missedResetGroup != null
+                && d.num64("r." + missedNumbers + ".ts", -1) < missedResetTs) {
+            TelAdbEntryStruct group = recents[missedNumbers - 1].getCallStackEntry();
+            int seen = Math.max(1, missedResetGroup.adbPhoneDataCount);
+            if (group.clNumber.length() > 0 && group.clNumber.equals(missedResetGroup.clNumber)
+                    && group.adbPhoneDataCount > seen)
+                missedCalls -= seen;
+        }
+    }
+
+    /* The phone's first ListUpdate carries only the counts; the entries follow in later
+     * messages, each placed at its index (hook tel_merge_lists). */
+    private static boolean allRecentsArrived(CarplayBus.Data d, int rn) {
+        for (int i = 0; i < rn; i++) {
+            if (d.num64("r." + i + ".ts", 0) <= 0 && d.str("r." + i + ".a", "").length() == 0
+                    && d.str("r." + i + ".b", "").length() == 0) return false;
+        }
+        return true;
     }
 
     private void publishLists() {
@@ -841,7 +885,7 @@ public class GatedPhoneService implements CombiBAPServicePhone {
 
     private void publishComm() {
         real.updateSignalQuality(signalPct);
-        real.updateRegisterState(regState, 0, 0);
+        real.updateRegisterState(regState, 0, packetDataNetworkType());
         int valid = carrier.length() > 0 ? 1 : 0;
         real.updateNetworkProvider(valid, carrier, valid, carrier);
         real.updateMobileBatteryLevel(batteryLevel(batteryPct));
@@ -850,6 +894,12 @@ public class GatedPhoneService implements CombiBAPServicePhone {
             Log.i(TAG, "iPhone battery " + batteryPct + "% -> VC level "
                 + batteryLevel(batteryPct).getMobileChargeLevel1().getChargeLevelPercent());
         }
+    }
+
+    /* The packet data type is the car's own modem (stock reads getNadInstanceState()), not the
+     * phone's, and stock gives a BT phone 255 "unknown" without one, never 0 "no data service". */
+    private int packetDataNetworkType() {
+        return haveStockRegState ? stockDataType : PACKET_DATA_UNKNOWN;
     }
 
     /* iAP2 RegistrationStatus (0 unknown, 1 not registered, 2 searching, 3 denied,
@@ -1045,6 +1095,7 @@ public class GatedPhoneService implements CombiBAPServicePhone {
     private void publishCarPlay() {
         real.updateFsgSetup(asHfp(stockFsg));
         real.updateFSGOperationState(TEL_STATE_PHONE_ON_NO_SIM, false, true);
+        real.updateLockState(LOCK_STATE_NO_LOCK);
         boolean[] support = new boolean[MOBILE_SERVICE_SUPPORT_MAX];
         support[MOBILE_SERVICE_SUPPORT_CALL_STATE] = true;
         support[MOBILE_SERVICE_SUPPORT_CALL_INFO] = true;
@@ -1063,6 +1114,9 @@ public class GatedPhoneService implements CombiBAPServicePhone {
         support[MOBILE_SERVICE_SUPPORT_FAVORITE_LIST] = true;
         support[MOBILE_SERVICE_SUPPORT_MISSED_CALL_INDICATION] = true;
         support[MOBILE_SERVICE_SUPPORT_REGISTER_STATE] = true;
+        /* Stock declares LockState for every phone (BAPPropertyTelMobileServiceSupport);
+         * without it the cluster may keep the "SIM not available" it took before. */
+        support[MOBILE_SERVICE_SUPPORT_LOCK_STATE] = true;
         support[MOBILE_SERVICE_SUPPORT_NETWORK_PROVIDER] = true;
         support[MOBILE_SERVICE_SUPPORT_SIGNAL_QUALITY] = true;
         support[MOBILE_SERVICE_SUPPORT_MOBILE_BATTERY_LEVEL] = true;
@@ -1077,6 +1131,7 @@ public class GatedPhoneService implements CombiBAPServicePhone {
     private void replayStock() {
         if (stockFsg != null) real.updateFsgSetup(stockFsg);
         if (haveStockOp) real.updateFSGOperationState(stockTelState, stockPrivacy, stockEnhancedPrivacy);
+        if (haveStockLock) real.updateLockState(stockLock);
         if (stockSupport != null) real.updateMobileServiceSupport(stockSupport);
         real.updateCallStates(stockStates, stockEcallPending);  /* null = stock's EMPTY_CALL_STATES */
         real.updateCallInfo(stockInfos);
@@ -1278,7 +1333,6 @@ public class GatedPhoneService implements CombiBAPServicePhone {
 
     /* ---------------- pass-through ---------------- */
 
-    public void updateLockState(int i) { real.updateLockState(i); }
     public synchronized void updateDisconnectReason(int i) { if (!gated) real.updateDisconnectReason(i); }
     public void dialNumberResult(int i) { real.dialNumberResult(i); }
     public void dialNumberFromAdbEntryResult(int i) { real.dialNumberFromAdbEntryResult(i); }

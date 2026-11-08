@@ -355,9 +355,23 @@ int main(void) {
         memset(&ctx, 0, sizeof(ctx));
         memset(&f, 0, sizeof(f));
         tel_module_def.on_state(&ctx, HOOK_EVENT_IDENTIFY_START, NULL);
-        before = lists_pub_count;
         ctx.direction = MSG_DIR_INCOMING;
         f.msgid = 0x4171;
+        /* A favourites-only update cannot confirm that recents are empty. */
+        static const uint8_t empty_recents[] = { 0, 6, 0, 2, 0, 0 };
+        f.payload = cap_fav + 6;
+        f.payload_len = sizeof(cap_fav) - 1 - 6;
+        tel_module_def.on_message(&ctx, &f);
+        assert(!strstr(last_bus_dump, "r.empty=1\n"));
+        f.payload = empty_recents;
+        f.payload_len = sizeof(empty_recents);
+        tel_module_def.on_message(&ctx, &f);
+        assert(strstr(last_bus_dump, "r.empty=1\n"));
+        f.payload = cap_fav + 6;
+        f.payload_len = sizeof(cap_fav) - 1 - 6;
+        tel_module_def.on_message(&ctx, &f);
+        assert(strstr(last_bus_dump, "r.empty=1\n"));
+        before = lists_pub_count;
         f.payload = cap_avail + 6;
         f.payload_len = sizeof(cap_avail) - 1 - 6;
         tel_module_def.on_message(&ctx, &f);
@@ -366,6 +380,7 @@ int main(void) {
         f.payload_len = sizeof(cap_entries) - 1 - 6;
         tel_module_def.on_message(&ctx, &f);
         assert(lists_pub_count == before + 1);
+        assert(!strstr(last_bus_dump, "r.empty=1\n"));
         f.payload = cap_fav + 6;
         f.payload_len = sizeof(cap_fav) - 1 - 6;
         tel_module_def.on_message(&ctx, &f);

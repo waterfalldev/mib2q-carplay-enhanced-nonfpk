@@ -180,7 +180,8 @@ fi
 if [ "$want_transports" = 1 ]; then
     transport_plain=(CoverArtClearTest TouchpadControllerTest com.luka.carplay.bus.CarplayBusTransportTest
         com.luka.carplay.rgd.RendererServerTransportTest)
-    transport_stock=(com.luka.carplay.core.VehicleDataEncodingTest HuTimePresentationTest)
+    transport_stock=(com.luka.carplay.core.VehicleDataEncodingTest HuTimePresentationTest
+        com.luka.carplay.telephony.GatedPhoneLockStateTest)
     sources_of "${transport_plain[@]}" com.luka.carplay.rgd.RendererRerouteTransportTest
     compile transport-plain "$PATCH_JAR" "${sources[@]}"
     plain=$COMPILED_DIR
