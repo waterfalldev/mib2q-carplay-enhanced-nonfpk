@@ -5,11 +5,19 @@ int main(void) {
     struct cp_peer_health h={0};
     assert(!cp_peer_health_sample(&h,1,0,0,0,0,0,1));
     assert(!cp_peer_health_sample(&h,1,1,0,0,3,0,1000));
+    assert(cp_peer_idle_since(&h,1,1200,3300));
+    assert(!cp_peer_idle_since(&h,2,1200,3300)); /* unrelated session */
+    assert(!cp_peer_idle_since(&h,1,1200,11000)); /* stale sample */
+    assert(!cp_peer_idle_since(&h,1,1200,0)); /* no clock */
+    assert(!cp_peer_idle_since(&h,1,1200,1100)); /* clock regressed */
+    assert(!cp_peer_idle_since(&h,1,1000,3300)); /* same millisecond */
     /* Static screen: no new audio/video/HTTP, only real timing replies. */
     for(uint64_t now=4000;now<100000;now+=3000)
         assert(!cp_peer_health_sample(&h,1,1,0,0,(uint32_t)now,0,now));
+    assert(!cp_peer_idle_since(&h,1,1200,h.last_ms)); /* timing alone permits recovery */
     assert(!cp_peer_health_sample(&h,1,1,h.rx,h.activity,h.timing,0,h.last_ms+9999));
     assert(cp_peer_health_sample(&h,1,1,h.rx,h.activity,h.timing,0,h.last_ms+10000));
+    assert(cp_peer_idle_since(&h,1,1200,h.last_ms+10000)); /* teardown in progress */
     assert(!cp_peer_health_sample(&h,1,1,h.rx,h.activity,h.timing,0,h.last_ms+11000));
     assert(!cp_peer_health_sample(&h,7,1,0,0,3,0,1000));
     /* Correlated replies can have RTT too large for clock adjustment.

@@ -15,6 +15,16 @@ struct cp_peer_health {
     uint32_t rx, activity, timing, timing_large_rtt;
     int armed, expired, started;
 };
+/* Advisory only. Missing, stale or regressed samples must not block map recovery. */
+static inline int cp_peer_idle_since(const struct cp_peer_health *h, uintptr_t session,
+                                     uint64_t since_ms, uint64_t now_ms)
+{
+    if (!h->armed || !h->started || h->session != session) return 0;
+    if (h->expired) return 1; /* shutdown is already in progress */
+    return h->last_ms &&
+           h->last_ms < since_ms && since_ms <= now_ms && now_ms - h->last_ms < CP_PEER_SILENT_MS;
+}
+
 static inline int cp_peer_health_sample(struct cp_peer_health *h, uintptr_t session,
     int started, uint32_t rx, uint32_t activity, uint32_t timing, uint32_t timing_large_rtt, uint64_t now)
 {

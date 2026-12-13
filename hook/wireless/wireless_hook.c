@@ -5,6 +5,7 @@
 #include "iap_channel.h"
 #include "advertisement.h"
 #include "peer_health.h"
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -440,6 +441,51 @@ static void wireless_setup(hook_setup_ctx_t *setup)
         }
     }
     pthread_mutex_unlock(&lock);
+}
+
+int cp_wireless_peer_idle_since(void *session, uint64_t since_ms)
+{
+    unsigned i;
+    int idle = 0;
+    uint64_t now = monotonic_ms();
+    pthread_mutex_lock(&lock);
+    for (i = 0; i < CONNECTIONS; ++i) {
+        if (cp_peer_idle_since(&connections[i].health, (uintptr_t)session, since_ms, now)) {
+            idle = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return idle;
+}
+
+int cp_wireless_control_peer(void *session, struct sockaddr_storage *peer)
+{
+    socklen_t length = sizeof(*peer);
+    int family = AF_UNSPEC;
+    unsigned i;
+    pthread_mutex_lock(&lock);
+    for (i = 0; i < CONNECTIONS; ++i) {
+        struct connection *c = &connections[i];
+        void *context = c->http ? cp210_ptr(c->http, 8) : NULL;
+        if (context && cp210_ptr(context, 244) == session && cp_pair_is_encrypted(c->pair)) {
+            if (getpeername(c->fd, (struct sockaddr *)peer, &length) == 0) family = peer->ss_family;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (family == AF_INET6) {
+        const struct sockaddr_in6 *address = (const struct sockaddr_in6 *)peer;
+        if (IN6_IS_ADDR_V4MAPPED(&address->sin6_addr)) {
+            struct sockaddr_in v4;
+            memset(&v4, 0, sizeof(v4));
+            v4.sin_family = AF_INET;
+            memcpy(&v4.sin_addr, &address->sin6_addr.s6_addr[12], sizeof(v4.sin_addr));
+            memcpy(peer, &v4, sizeof(v4));
+            family = AF_INET;
+        }
+    }
+    return family;
 }
 
 static void wireless_setup_response(hook_setup_ctx_t *setup)
