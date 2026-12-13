@@ -27,6 +27,49 @@
 #include "cluster_video_ring.h"
 #include "most/check.h"
 
+#ifdef CARPLAY_WIRELESS_ALT
+#include "wireless/media.h"
+#include "wireless/wireless_hook.h"
+
+static int key_available;
+
+int cp_media_alt_available(void) { return cp_dio_owner_is_wireless(); }
+
+static int peer_idle, idle_checks;
+int cp_wireless_peer_idle_since(void *session, uint64_t since_ms) {
+    int idle = __sync_fetch_and_add(&peer_idle, 0);
+    if (session && since_ms) __sync_fetch_and_add(&idle_checks, 1);
+    return idle;
+}
+
+int cp_wireless_control_peer(void *session, struct sockaddr_storage *peer) {
+    struct sockaddr_in address = {0};
+    (void)session;
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    memcpy(peer, &address, sizeof(address));
+    return AF_INET;
+}
+
+int cp_media_alt_claim(void *session, uint64_t connection_id, uint8_t key[32]) {
+    (void)session;
+    if (!key_available || connection_id != 1000) return kStateErr;
+    key_available = 0;
+    memset(key, 0x4b, 32);
+    return 0;
+}
+
+/* Record framing, key, nonce and tag at the boundary to the paired SDK. */
+int cp_pair_open(const uint8_t key[32], const uint8_t nonce[8], const void *aad, size_t aad_len,
+                 const void *cipher, size_t length, const uint8_t tag[16], void *plain) {
+    const uint8_t *header = aad;
+    if (key[0] != 0x4b || aad_len != 128 || header[4] || nonce[0] != tag[0] || tag[15] != 0x7a)
+        return kAuthenticationErr;
+    memmove(plain, cipher, length);
+    return 0;
+}
+#endif
+
 /* ---------------------------------------------------------------- fake CFLite */
 
 enum { K_STRING, K_NUMBER, K_BOOL, K_DICT, K_ARRAY, K_DATA };
@@ -996,8 +1039,107 @@ static void night_mode_failures(void) {
     most_map_module_def.on_shutdown();
 }
 
-int main(void) {
+#ifdef CARPLAY_WIRELESS_ALT
+static void paired_frame(const uint8_t *frame, size_t size, uint8_t nonce, int tag_valid) {
+    uint8_t payload[128] = {0};
+    memcpy(payload, frame, size);
+    payload[size] = nonce;
+    payload[size + 15] = tag_valid ? 0x7a : 0;
+    packet(0, payload, size + 16);
+}
+
+static void wireless_stream(void) {
+    static const int cluster_only[] = {111};
+    obj *request = setup_request(cluster_only, 1), *reply = dict(), *session = dict();
+    hook_setup_ctx_t setup = {0};
+    cvr_reader_t ring;
+    obj *streams;
+    int fd, sent;
+    setenv("CARPLAY_DIO_OWNER_MODE", "wireless", 1);
+    setup.request = request;
+    setup.response = reply;
+    setup.session = session;
+    most_map_module_def.airplay.on_setup_response(&setup);
+    check(!get(reply, "streams"), "paired setup cannot advertise a port without a fresh key");
+    key_available = 1;
+    most_map_module_def.airplay.on_setup_response(&setup);
+    streams = get(reply, "streams");
+    g_port = streams && streams->count == 1 ? (int)num(streams->values[0], "dataPort") : 0;
+    check(g_port != 0 && !key_available, "paired setup advertises an IPv4 port with a one-use stream key");
+    WAIT_WHILE(1000, g_sent < 2);
+    sent = g_sent;
+    fd = connect_receiver();
+    g_wire_size = 0;
+    packet(1, k_avcc, sizeof(k_avcc));
+    paired_frame(k_idr, sizeof(k_idr), 0, 1);
+    check(fd >= 0 && write(fd, g_wire, g_wire_size) == (ssize_t)g_wire_size && bus_event(1, NULL, NULL),
+          "wireless stream ready for key-frame recovery");
+    if (cvr_reader_attach(&ring) == 0) {
+        __sync_lock_test_and_set(&peer_idle, 1);
+        cvr_reader_request_key(&ring);
+        WAIT_WHILE(1000, g_sent < sent + 1);
+        check(g_sent == sent + 1, "the first wireless key-frame request always gets through");
+        cvr_reader_request_key(&ring);
+        WAIT_WHILE(1800, !__sync_fetch_and_add(&idle_checks, 0));
+        check(idle_checks == 1 && g_sent == sent + 1, "no repeat during wireless silence");
+        __sync_lock_test_and_set(&peer_idle, 0);
+        cvr_reader_request_key(&ring);
+        WAIT_WHILE(1800, g_sent < sent + 2);
+        check(g_sent == sent + 2, "peer activity allows recovery even without a new frame");
+        __sync_lock_test_and_set(&peer_idle, 1);
+        g_wire_size = 0;
+        paired_frame(k_p_frame, sizeof(k_p_frame), 1, 1);
+        check(write(fd, g_wire, g_wire_size) == (ssize_t)g_wire_size, "wireless video resumes");
+        cvr_reader_request_key(&ring);
+        WAIT_WHILE(1800, g_sent < sent + 3);
+        check(g_sent == sent + 3, "fresh video allows a request even when the control channel is quiet");
+        cvr_reader_detach(&ring);
+    } else {
+        check(0, "wireless recovery can attach to the ring");
+    }
+    if (fd >= 0) close(fd);
+    check(refs_become(session, 1), "the wireless recovery session releases its references");
+    CFRelease(reply);
+    setup.response = reply = dict();
+    key_available = 1;
+    most_map_module_def.airplay.on_setup_response(&setup);
+    g_wire_size = 0;
+    packet(1, k_avcc, sizeof(k_avcc));
+    paired_frame(k_idr, sizeof(k_idr), 0, 1);
+    paired_frame(k_p_frame, sizeof(k_p_frame), 1, 1);
+    paired_frame(k_idr, sizeof(k_idr), 2, 0);
+    check(send_wire(), "paired stream accepts IPv4 and reads a fragmented packet");
+    if (cvr_reader_attach(&ring) == 0) {
+        check(ring_record(&ring, CVR_CONFIG, k_annexb, 17) && ring_record(&ring, CVR_FRAME | CVR_KEY, k_annexb + 17, 16)
+              && ring_record(&ring, CVR_FRAME, k_annexb + 33, 8) && !ring_record(&ring, CVR_FRAME | CVR_KEY, k_annexb + 17, 16),
+              "paired video publishes authenticated frames, then stops at an invalid tag");
+        cvr_reader_detach(&ring);
+    } else {
+        check(0, "paired video creates the frame ring");
+    }
+    fd = connect_receiver();
+    check(closed_by_receiver(fd), "a second connection cannot reuse the paired stream key");
+    if (fd >= 0) close(fd);
+    check(refs_become(session, 1), "authentication failure releases the held session");
+    CFRelease(session);
+    CFRelease(request);
+    CFRelease(reply);
+}
+#endif
+
+int main(int argc, char **argv) {
     int live;
+#ifdef CARPLAY_WIRELESS_ALT
+    if (argc == 2 && !strcmp(argv[1], "wireless")) {
+        wireless_stream();
+        shm_unlink(CVR_SHM_NAME);
+        printf("most_map_hook_test (wireless): %d checks, %d failures\n", checks, failures);
+        return failures ? 1 : 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     server_info();
     live = g_live;
     setup_requests();
