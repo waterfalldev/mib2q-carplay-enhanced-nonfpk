@@ -47,9 +47,8 @@
 #define ALT_SAFE_Y              0
 #define ALT_SAFE_WIDTH          500
 #define ALT_SAFE_HEIGHT         278
-/* The reference asks for 60.  At 30 the phone sent ~20 a second (map22), at 60 a steady 30
- * (map23); the MOST stream takes the newest at 15 (MostPresentation.CARPLAY_MAP_RATE). */
-#define ALT_MAX_FPS             60
+/* Match MostPresentation.CARPLAY_MAP_RATE for the 800x298 MOST stream. */
+#define ALT_MAX_FPS             15
 #define ALT_PIXELS_PER_MM       5                          /* physical size estimate */
 #define ALT_DISPLAY_FEATURES    2                          /* knob-driven, as the reference */
 #define ALT_PRIMARY_INPUT       3                          /* knob, as the reference */

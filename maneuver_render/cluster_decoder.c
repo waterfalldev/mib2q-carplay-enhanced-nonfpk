@@ -121,8 +121,6 @@ static struct {
     uint64_t first_at;                          /* the stream's first picture, for its rate */
     unsigned gap_max;                           /* longest pause between pictures, us */
     unsigned shown;                             /* pictures copied into the window */
-    /* The shown pictures' luma, by the copy (close_decoder reads it after the last copy). */
-    uint64_t luma[3];                           /* bytes, below 16, above 235 */
 } g;
 
 /* The range the stream's SPS signals (h264_sps_range): written at a config, read by the copy. */
@@ -299,7 +297,7 @@ static size_t tiled_bytes(uint32_t w, uint32_t h) {
  * (luma 16-235, chroma 16-240) looked dull there (map27), so the copy expands it to 0-255;
  * chroma 128 stays 128.  A full-range picture is copied as it is: expanded, everything above
  * 235 would turn white (light mode looked washed out, map28). */
-static uint8_t g_full_luma[256], g_full_chroma[256], g_same[256];
+static uint8_t g_full_luma[256], g_full_chroma[256];
 static pthread_once_t g_full_once = PTHREAD_ONCE_INIT;
 
 static void full_range_tables(void) {
@@ -307,16 +305,15 @@ static void full_range_tables(void) {
     for (i = 0; i < 256; ++i) {
         g_full_luma[i] = (uint8_t)(i <= 16 ? 0 : i >= 235 ? 255 : ((i - 16) * 255 + 109) / 219);
         g_full_chroma[i] = (uint8_t)(i <= 16 ? 0 : i >= 240 ? 255 : ((i - 16) * 255 + 112) / 224);
-        g_same[i] = (uint8_t)i;
     }
 }
 
 /* One TILE_4x2 plane, `rows` tile rows of it, into a linear plane of cw x ch through `range`;
- * `luma` (or NULL) counts its bytes, those below 16 and those above 235.  Each tile is mapped in
- * a cached copy and leaves as whole rows: byte by byte straight between the decoder's buffer
+ * a NULL range preserves every byte. Keep the cached tile and whole-row copies:
+ * byte by byte straight between the decoder's buffer
  * and the window's took 51 ms a picture (map28), whole rows ~1 (map27). */
 static void untile_plane(const uint8_t *src, size_t cols, size_t rows, uint8_t *dst, int stride, int cw, int ch,
-                         const uint8_t *range, uint64_t *luma) {
+                         const uint8_t *range) {
     uint8_t tile[CD_TILE_BYTES];
     size_t tx, ty, r, i;
     for (ty = 0; ty < rows; ++ty)
@@ -325,17 +322,9 @@ static void untile_plane(const uint8_t *src, size_t cols, size_t rows, uint8_t *
             memcpy(tile, src + tile_index(tx, ty, cols, rows) * CD_TILE_BYTES, CD_TILE_BYTES);
             for (r = 0; r < CD_TILE_H && (int)(y0 + r) < ch; ++r) {
                 uint8_t *row = tile + r * CD_TILE_W;
-                if (luma) {
-                    unsigned low = 0, high = 0;
-                    for (i = 0; i < n; ++i) {
-                        low += row[i] < 16;
-                        high += row[i] > 235;
-                    }
-                    luma[0] += n;
-                    luma[1] += low;
-                    luma[2] += high;
+                if (range) {
+                    for (i = 0; i < n; ++i) row[i] = range[row[i]];
                 }
-                for (i = 0; i < n; ++i) row[i] = range[row[i]];
                 memcpy(dst + (y0 + r) * (size_t)stride + x0, row, n);
             }
         }
@@ -386,13 +375,10 @@ static void close_decoder(const char *why) {
         /* The phone's own rate: pictures over the span they arrived in, and its longest pause. */
         uint64_t span_ms = g.pictures > 1 ? (g.newest_at - g.first_at) / 1000000u : 0u;
         unsigned fps10 = span_ms ? (unsigned)((uint64_t)(g.pictures - 1) * 10000u / span_ms) : 0u;
-        /* Their luma outside video range, per mille: how the range they signal holds up. */
-        unsigned low = g.luma[0] ? (unsigned)(g.luma[1] * 1000u / g.luma[0]) : 0u;
-        unsigned high = g.luma[0] ? (unsigned)(g.luma[2] * 1000u / g.luma[0]) : 0u;
         fprintf(stderr, "cluster_decoder: stream %u decoder closed (%s): %u units in, %u pictures, %u dropped, "
-                "%u errors; arriving at %u.%u fps, longest gap %u ms; %u shown, luma %u.%u%% below 16, "
-                "%u.%u%% above 235\n", g.stream, why, g.fed, g.pictures, g.dropped, g.errors, fps10 / 10,
-                fps10 % 10, g.gap_max / 1000u, g.shown, low / 10, low % 10, high / 10, high % 10);
+                "%u errors; arriving at %u.%u fps, longest gap %u ms; %u shown\n",
+                g.stream, why, g.fed, g.pictures, g.dropped, g.errors, fps10 / 10, fps10 % 10,
+                g.gap_max / 1000u, g.shown);
     }
 }
 
@@ -409,7 +395,6 @@ static int open_decoder(uint32_t stream) {
     g.errors = g.pictures = 0;
     g.shown = g.gap_max = 0;
     g.newest_at = g.first_at = 0;
-    memset(g.luma, 0, sizeof(g.luma));
     pthread_mutex_unlock(&g_lock);
     g.stream = stream;
     g.fed = g.dropped = g.logged_errors = 0;
@@ -587,10 +572,10 @@ int cluster_decoder_copy(unsigned *serial, uint8_t *y, int y_stride, uint8_t *uv
         size_t cols, rows, chroma_rows, chroma_at;
         const uint8_t *src = p->buffer + p->offset;
         const int full = __sync_fetch_and_add(&g_range, 0) == 1;
-        pthread_once(&g_full_once, full_range_tables);
+        if (!full) pthread_once(&g_full_once, full_range_tables);
         tile_layout(fw, fh, &cols, &rows, &chroma_rows, &chroma_at);
-        untile_plane(src, cols, rows, y, y_stride, cw, ch, full ? g_same : g_full_luma, g.luma);
-        untile_plane(src + chroma_at, cols, chroma_rows, uv, uv_stride, cw, ch / 2, full ? g_same : g_full_chroma, NULL);
+        untile_plane(src, cols, rows, y, y_stride, cw, ch, full ? NULL : g_full_luma);
+        untile_plane(src + chroma_at, cols, chroma_rows, uv, uv_stride, cw, ch / 2, full ? NULL : g_full_chroma);
         copied = 1;
     } else if (!g.warned_short++) {
         fprintf(stderr, "cluster_decoder: a %u-byte picture, short of TILE_4x2 %ux%u; not shown\n",

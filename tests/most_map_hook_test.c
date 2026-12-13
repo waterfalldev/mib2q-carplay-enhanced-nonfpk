@@ -604,7 +604,7 @@ static void server_info(void) {
           && strcmp(str(cluster, "initialURL"), "maps:/car/instrumentcluster/map") == 0
           && num(cluster, "widthPixels") == 800 && num(cluster, "heightPixels") == 298
           && num(cluster, "widthPhysical") == 160 && num(cluster, "heightPhysical") == 60
-          && num(cluster, "maxFPS") == 60 && num(cluster, "features") == 2
+          && num(cluster, "maxFPS") == 15 && num(cluster, "features") == 2
           && num(cluster, "primaryInputDevice") == 3 && num(cluster, "initialViewArea") == 0,
           "the cluster display: its UUID, type 111, the cluster-map URL, the map's size, knob-driven");
     area = get(cluster, "viewAreas") ? get(cluster, "viewAreas")->values[0] : NULL;
