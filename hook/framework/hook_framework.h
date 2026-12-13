@@ -93,6 +93,8 @@ typedef struct {
     hook_control_callback_t on_control_response;
     /* AirPlayReceiverSessionSetSecurityInfo: after stock accepted the key. */
     hook_security_info_callback_t on_security_info;
+    /* Stock accepted the main display's night mode update. */
+    void (*on_night_mode)(void *session, int night);
 } hook_airplay_seams_t;
 
 /* The 210 HTTP adapter owns the binary ABI. Modules own protocol state.

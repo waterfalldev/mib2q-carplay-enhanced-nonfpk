@@ -150,6 +150,25 @@ HOOK_EXPORT void *AirPlayCopyServerInfo(void *session, void *qualifier, void *ma
     return info;
 }
 
+typedef int (*fn_sess_set_night_t)(void *, int, void *, void *);
+
+HOOK_EXPORT int AirPlayReceiverSessionSetNightMode(void *session, int night,
+                                                   void *completion, void *context) {
+    static fn_sess_set_night_t real;
+    int result;
+    size_t i, count;
+    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "AirPlayReceiverSessionSetNightMode");
+    if (!real) return kBadReferenceErr;
+    result = real(session, night, completion, context);
+    if (result != 0) return result;
+    count = hook_framework_module_count();
+    for (i = 0; i < count; ++i) {
+        const hook_module_def_t *def = hook_framework_module_at(i);
+        if (def && def->airplay.on_night_mode) def->airplay.on_night_mode(session, night != 0);
+    }
+    return result;
+}
+
 /* ── AirPlayReceiverSessionSetup ────────────────────────────────────────────
  * Modules see the request before stock (the only chance to record what stock
  * is about to reject), then the response.  `result` is threaded through every

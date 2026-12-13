@@ -2770,41 +2770,16 @@ static int alt_send_cluster_night_mode(uint32_t gen, int night, const char *reas
 
 /* This is a proven LD_PRELOAD boundary seam: MU1316 dio_manager imports and
  * calls AirPlayReceiverSessionSetNightMode at 0x155898 with
- * (session, requestedNightMode, NULL, NULL).  Preserve stock/main-screen
- * behaviour and mirror the same state to the UUID-addressed cluster display.
- * The initial value is already seeded from stock /info; any pre-session call is
- * also retained and replayed at the first stream-111 IDR, after
- * g_alt_session becomes valid. */
-typedef int (*fn_sess_set_night_t)(void *, int, void *, void *);
-HOOK_EXPORT int AirPlayReceiverSessionSetNightMode(void *session, int night,
-                                       void *completion, void *context)
+ * (session, requestedNightMode, NULL, NULL). Mirror the accepted stock value
+ * to the UUID-addressed cluster display. */
+static void alt_on_night_mode(void *session, int night)
 {
-    static fn_sess_set_night_t real;
-    int rc;
-    int clusterRc = kUnsupportedErr;
-
-    if (!real)
-        real = (fn_sess_set_night_t)dlsym(RTLD_NEXT,
-                                          "AirPlayReceiverSessionSetNightMode");
-    if (!real) {
-        LOG_ERROR(LOG_MODULE, "SetNightMode real==NULL");
-        return kBadReferenceErr;
-    }
-
-    g_alt_night_mode = night ? 1 : 0;
-    g_alt_night_dio_session = session;   /* this session's /info no longer seeds it */
-    rc = real(session, night, completion, context);
+    g_alt_night_mode = night;
+    g_alt_night_dio_session = session;
     if (env_on("ALTSCREEN_HANDLE_ALT")) {
         uint32_t gen = alt_generation_for_session(session);
-        if (gen)
-            clusterRc = alt_send_cluster_night_mode(gen, g_alt_night_mode,
-                                                    "dio-update");
+        if (gen) (void)alt_send_cluster_night_mode(gen, night, "dio-update");
     }
-
-    LOG_INFO(LOG_MODULE,
-             "AirPlayReceiverSessionSetNightMode night=%d stock_rc=%d%s cluster_rc=%d%s",
-             g_alt_night_mode, rc, ap_status(rc), clusterRc, ap_status(clusterRc));
-    return rc; /* a cluster-only failure must never break stock main CarPlay */
 }
 
 /* Steering-wheel MapScale -> cluster-only map zoom.
@@ -3128,9 +3103,7 @@ static int altscreen_enabled(void) { return !hook_cluster_is_most() && !hook_clu
 /* AltScreen selects the Maps source-rate profile in iAP2 Identify, then
  * enables the feature in the SETUP response, publishes the two-display
  * contract in /info, and owns the
- * type-111 receiver that TearDown must stop.
- * AirPlayReceiverSessionSetNightMode stays interposed here — it has exactly one
- * consumer, so it needs no framework seam. */
+ * type-111 receiver that TearDown must stop. */
 const hook_module_def_t altscreen_module_def = {
     .name = "altscreen",
     .priority = HOOK_PRIORITY_NORMAL,
@@ -3142,6 +3115,7 @@ const hook_module_def_t altscreen_module_def = {
         .on_setup_response = alt_on_setup_response,
         .on_server_info = alt_on_server_info,
         .on_teardown = alt_on_teardown,
-        .on_control = alt_on_control
+        .on_control = alt_on_control,
+        .on_night_mode = alt_on_night_mode,
     }
 };
