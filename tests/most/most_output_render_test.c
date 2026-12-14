@@ -284,7 +284,8 @@ static void expect_render_size(const char *what, int w, int h, int sw, int sh, i
           what, g_rb_w[g_ss_depth], g_rb_h[g_ss_depth]);
     check(g_tex_w[g_fxaa_tex] == sw && g_tex_h[g_fxaa_tex] == sh, "%s: FXAA %dx%d",
           what, g_tex_w[g_fxaa_tex], g_tex_h[g_fxaa_tex]);
-    for (i = 0; i < FBO_COUNT; i++) {
+    check(!g_fbos[FBO_ROAD_NEXT] && !g_fbo_texs[FBO_ROUTE_NEXT], "%s: no transition pair", what);
+    for (i = 0; i < FBO_ROAD_NEXT; i++) {
         check(g_tex_w[g_fbo_texs[i]] == mask_extent(mw) && g_tex_h[g_fbo_texs[i]] == mask_extent(mh),
               "%s: mask %d %dx%d, expected %dx%d", what, i, g_tex_w[g_fbo_texs[i]], g_tex_h[g_fbo_texs[i]],
               mask_extent(mw), mask_extent(mh));

@@ -87,7 +87,12 @@ GLuint glCreateShader(GLenum type) { (void)type; return g_next_name++; }
 GLuint glCreateProgram(void) { return g_next_name++; }
 void glGetShaderiv(GLuint s, GLenum p, GLint *v) { (void)s; *v = p == GL_COMPILE_STATUS ? GL_TRUE : 0; }
 void glGetProgramiv(GLuint s, GLenum p, GLint *v) { (void)s; *v = p == GL_LINK_STATUS ? GL_TRUE : 0; }
-GLenum glCheckFramebufferStatus(GLenum t) { (void)t; return GL_FRAMEBUFFER_COMPLETE; }
+static int fail_next_route, deleted_fbos, deleted_textures;
+GLenum glCheckFramebufferStatus(GLenum t) {
+    (void)t;
+    if (fail_next_route && g_bound_fbo == g_fbos[FBO_ROUTE_NEXT]) return 0;
+    return GL_FRAMEBUFFER_COMPLETE;
+}
 void glGetIntegerv(GLenum p, GLint *v) { *v = (p == GL_MAX_TEXTURE_SIZE || p == GL_MAX_RENDERBUFFER_SIZE) ? 8192 : 0; }
 GLenum glGetError(void) { return GL_NO_ERROR; }
 #ifdef GL_PROGRAM_CACHE_H
@@ -114,11 +119,11 @@ void glBindAttribLocation(GLuint p, GLuint i, const char *n) { (void)p; (void)i;
 void glBindRenderbuffer(GLenum t, GLuint r) { (void)t; (void)r; }
 void glBlendFuncSeparate(GLenum a, GLenum b, GLenum c, GLenum d) { (void)a; (void)b; (void)c; (void)d; }
 void glCompileShader(GLuint s) { (void)s; }
-void glDeleteFramebuffers(GLsizei n, const GLuint *f) { (void)n; (void)f; }
+void glDeleteFramebuffers(GLsizei n, const GLuint *f) { while (n--) deleted_fbos += !!*f++; }
 void glDeleteProgram(GLuint p) { (void)p; }
 void glDeleteRenderbuffers(GLsizei n, const GLuint *r) { (void)n; (void)r; }
 void glDeleteShader(GLuint s) { (void)s; }
-void glDeleteTextures(GLsizei n, const GLuint *t) { (void)n; (void)t; }
+void glDeleteTextures(GLsizei n, const GLuint *t) { while (n--) deleted_textures += !!*t++; }
 void glDepthFunc(GLenum f) { (void)f; }
 void glDepthMask(GLboolean f) { (void)f; }
 void glDisableVertexAttribArray(GLuint i) { (void)i; }
@@ -180,6 +185,8 @@ static void composites(char *out, size_t size) {
 static void push_paints_each_set_once(void) {
     maneuver_state_t cur, next;
     char first[1024], cached[1024], now[1024];
+    double settled = targets_mb();
+    int fbos = deleted_fbos, textures = deleted_textures;
     int frames = 0;
     memset(&cur, 0, sizeof(cur));
     memset(&next, 0, sizeof(next));
@@ -202,6 +209,9 @@ static void push_paints_each_set_once(void) {
     check(R.clears[FBO_ROAD_NEXT] == 1 && clears() == 1 && R.mask_draws > 0,
           "push start: the next road painted once, set 0 kept (clears %d/%d/%d/%d)",
           R.clears[0], R.clears[1], R.clears[2], R.clears[3]);
+    GLuint names = g_next_name;
+    check(g_fbos[FBO_ROAD_NEXT] && g_fbo_texs[FBO_ROUTE_NEXT] && targets_mb() > settled,
+          "push: allocate the next pair on first paint");
     composites(first, sizeof(first));
     check(strstr(first, "road0:") && strstr(first, "road1:") && strstr(first, "road0:") < strstr(first, "road1:"),
           "push start: current fades out from set 0, next fades in from set 1: %s", first);
@@ -236,6 +246,9 @@ static void push_paints_each_set_once(void) {
     maneuver_commit_pushed_state(&next);           /* engine_tick */
     render_invalidate_masks();
     frame(&next, NULL);
+    check(g_next_name == names && !g_fbos[FBO_ROAD_NEXT] && !g_fbo_texs[FBO_ROUTE_NEXT] &&
+          deleted_fbos == fbos + 2 && deleted_textures == textures + 2 && targets_mb() == settled,
+          "settled: reuse throughout push then delete both transition targets");
     composites(now, sizeof(now));
     check(R.clears[FBO_ROAD] == 1 && clears() == 1, "commit: set 0 repainted with the new current (clears %d/%d/%d/%d)",
           R.clears[0], R.clears[1], R.clears[2], R.clears[3]);
@@ -463,14 +476,54 @@ static void unfinished_painting_does_not_hide_overlays(void) {
     check(R.window_draws == 1, "pass 2 still copies the frame to the window (%d draws)", R.window_draws);
 }
 
+static void allocation_failure_recovers(void) {
+    int fbos = deleted_fbos, textures = deleted_textures;
+    GLuint names = g_next_name;
+    render_invalidate_masks();
+    render_begin_frame();
+    render_select_mask_set(1);
+    render_hold_mask_set();
+    render_begin_outline_mask(); render_end_outline_mask();
+    render_composite();
+    render_end_frame();
+    check(names == g_next_name, "held push: no allocation before first paint");
+
+    fail_next_route = 1;
+    for (int i = 0; i < 2; ++i) {
+        render_begin_frame();
+        memset(&R, 0, sizeof(R));
+        for (int set = 0; set < 2; ++set) {
+            render_select_mask_set(set);
+            render_begin_outline_mask(); render_end_outline_mask();
+            render_composite();
+        }
+        render_end_frame();
+        check(g_next_shared && !g_fbos[FBO_ROAD_NEXT] && !g_fbo_texs[FBO_ROUTE_NEXT] &&
+              R.clears[FBO_ROAD] == 2 && deleted_fbos == fbos + 2 && deleted_textures == textures + 2,
+              "allocation failure: discard partial pair once, repaint both on current targets");
+    }
+    fail_next_route = 0;
+    render_select_mask_set(0);
+    render_begin_frame();
+    render_end_frame();
+    check(!g_next_shared && g_set_dirty[0], "settled: discard overwritten current masks");
+    next_without_route_uses_current_route();
+    check(g_fbos[FBO_ROAD_NEXT] && !g_next_shared, "later push: retry succeeds");
+    fbos_resize(g_fb_w + 10, g_fb_h + 10);
+    check(!g_fbos[FBO_ROAD_NEXT] && g_set_dirty[1], "resize drops active transition pair");
+    fbos_resize(g_fb_w, g_fb_h);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (render_init(CR_DEFAULT_WIDTH, CR_DEFAULT_HEIGHT) != 0) {
         printf("FAIL: render_init\n");
         return 1;
     }
-    check(g_fbos[FBO_ROAD_NEXT] != 0 && g_fbo_texs[FBO_ROUTE_NEXT] != 0, "init: four mask framebuffers");
+    check(g_fbos[FBO_ROAD] && g_fbo_texs[FBO_ROUTE] && !g_fbos[FBO_ROAD_NEXT] && !g_fbo_texs[FBO_ROUTE_NEXT],
+          "init: only the current mask pair");
     push_paints_each_set_once();
+    allocation_failure_recovers();
     scene_push_paints_route_layers_once(1);
     scene_push_paints_route_layers_once(0);
     push_spreads_due_sets_over_frames();

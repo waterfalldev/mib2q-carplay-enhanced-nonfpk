@@ -273,6 +273,8 @@ static GLuint g_fbos[FBO_COUNT];
 static GLuint g_fbo_texs[FBO_COUNT];
 static int g_fbo_w = 0, g_fbo_h = 0;
 static GLint g_default_fbo = 0;  /* saved at init -- may not be 0 on macOS */
+static int g_next_used;   /* next masks requested in this frame */
+static int g_next_shared; /* allocation failed: repaint the current pair for both maneuvers */
 static int g_mask_set;                           /* set painted and composited */
 static int g_set_dirty[MASK_SETS] = { 1, 1 };    /* to be painted before its next composite */
 static int g_set_road[MASK_SETS];                /* painted a road mask since invalidated */
@@ -1029,17 +1031,25 @@ static int mask_extent(int n) {
     return alloc < n ? n : alloc;
 }
 
-static void fbos_init(int w, int h) {
-    int i;
-    g_fbo_w = mask_extent(w);
-    g_fbo_h = mask_extent(h);
+static int mask_count(void) {
+    return g_fbos[FBO_ROAD_NEXT] ? FBO_COUNT : FBO_ROAD_NEXT;
+}
 
-    /* Masks draw flat 2D with depth off (begin_mask), so they get no depth
-     * buffer: at 2267x1251 each, its clear alone was 2x2.8 Mpx per re-render. */
-    glGenTextures(FBO_COUNT, g_fbo_texs);
-    glGenFramebuffers(FBO_COUNT, g_fbos);
+static void free_mask_pair(int set) {
+    GLuint *fbos = &g_fbos[2 * set], *texs = &g_fbo_texs[2 * set];
+    glDeleteFramebuffers(2, fbos);
+    glDeleteTextures(2, texs);
+    fbos[0] = fbos[1] = texs[0] = texs[1] = 0;
+    invalidate_mask_set(set);
+}
 
-    for (i = 0; i < FBO_COUNT; i++) {
+/* A layer is cleared by fbo_bind before painting and sampled only after painting. */
+static int allocate_mask_pair(int set) {
+    int first = 2 * set, i;
+    glGenTextures(2, &g_fbo_texs[first]);
+    glGenFramebuffers(2, &g_fbos[first]);
+    for (i = first; i < first + 2; i++) {
+        if (!g_fbos[i] || !g_fbo_texs[i]) goto failed;
         glBindTexture(GL_TEXTURE_2D, g_fbo_texs[i]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_fbo_w, g_fbo_h, 0,
                      GL_RGBA, GL_UNSIGNED_BYTE, NULL);
@@ -1053,35 +1063,39 @@ static void fbos_init(int w, int h) {
                                GL_TEXTURE_2D, g_fbo_texs[i], 0);
 
         GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        if (status != GL_FRAMEBUFFER_COMPLETE)
-            fprintf(stderr, "render: FBO[%d] incomplete (0x%x)\n", i, status);
-
-        /* Make initial contents deterministic even if a given mask is never rendered. */
-        glViewport(0, 0, g_fbo_w, g_fbo_h);
-        glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+        if (glGetError() != GL_NO_ERROR || status != GL_FRAMEBUFFER_COMPLETE)
+            goto failed;
     }
-
     glBindTexture(GL_TEXTURE_2D, 0);
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
+    return 0;
+
+failed:
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, g_default_fbo);
+    free_mask_pair(set);
+    fprintf(stderr, "render: cannot allocate mask pair %d at %dx%d\n", set, g_fbo_w, g_fbo_h);
+    return -1;
+}
+
+static int fbos_init(int w, int h) {
+    g_fbo_w = mask_extent(w);
+    g_fbo_h = mask_extent(h);
     invalidate_mask_sets();
-    fprintf(stderr, "render: %d FBOs init %dx%d (mask half extents %.2f x %.2f)\n",
-            FBO_COUNT, g_fbo_w, g_fbo_h, g_mask_half_w, g_mask_half_h);
+    return allocate_mask_pair(0);
 }
 
 static void fbos_shutdown(void) {
-    if (g_fbos[0]) { glDeleteFramebuffers(FBO_COUNT, g_fbos); memset(g_fbos, 0, sizeof(g_fbos)); }
-    if (g_fbo_texs[0]) { glDeleteTextures(FBO_COUNT, g_fbo_texs); memset(g_fbo_texs, 0, sizeof(g_fbo_texs)); }
+    free_mask_pair(0);
+    if (g_fbos[FBO_ROAD_NEXT]) free_mask_pair(1);
+    g_next_shared = g_next_used = 0;
     g_fbo_w = g_fbo_h = 0;
-    invalidate_mask_sets();
 }
 
-
 static void fbos_resize(int w, int h) {
-    if (mask_extent(w) == g_fbo_w && mask_extent(h) == g_fbo_h) return;
+    if (g_fbos[0] && mask_extent(w) == g_fbo_w && mask_extent(h) == g_fbo_h) return;
     fbos_shutdown();
     fbos_init(w, h);
-    invalidate_mask_sets();
 }
 
 /* Bind a specific FBO, clear it, set flat overwrite mode */
@@ -1211,7 +1225,7 @@ int render_init(int fb_width, int fb_height) {
     g_fb_w = g_ss_w;
     g_fb_h = g_ss_h;
 
-    fbos_init(g_fb_w, g_fb_h);
+    if (fbos_init(g_fb_w, g_fb_h) < 0) return -1;
 
     /* Init tex_mode off */
     use_lit_program();
@@ -1231,7 +1245,7 @@ static int targets_complete(void) {
     int n = 0, ok = 1, i;
     fbos[n++] = g_ss_fbo;
     if (g_fxaa_prog) fbos[n++] = g_fxaa_fbo;
-    for (i = 0; i < FBO_COUNT; i++) fbos[n++] = g_fbos[i];
+    for (i = 0; i < mask_count(); i++) fbos[n++] = g_fbos[i];
     for (i = 0; i < n; i++) {
         if (!fbos[i]) { ok = 0; continue; }
         glBindFramebuffer(GL_FRAMEBUFFER, fbos[i]);
@@ -1247,7 +1261,7 @@ static int targets_complete(void) {
 
 /* Offscreen bytes at the current size: SSAA colour + depth16, FXAA colour, masks. */
 static double targets_mb(void) {
-    double ss = (double)g_ss_w * g_ss_h, masks = (double)g_fbo_w * g_fbo_h * FBO_COUNT;
+    double ss = (double)g_ss_w * g_ss_h, masks = (double)g_fbo_w * g_fbo_h * mask_count();
     return (ss * 6.0 + ss * 4.0 + masks * 4.0) / (1024.0 * 1024.0);
 }
 
@@ -1507,6 +1521,7 @@ void render_begin_frame(void) {
         }
     }
     g_mask_skip = 0;                  /* a mask painting that never ended must not skip more */
+    g_next_used = 0;
     g_mask_hold = 0;                  /* a hold lasts one frame at most */
     cr_rect_animate(&g_visible_area,now);
     cr_rect_animate(&g_content_offset,now);
@@ -1691,6 +1706,14 @@ void render_sync_camera(void) {
 
 void render_end_frame(void) {
     static const float quad[] = { -1,-1, 1,-1, 1,1, -1,-1, 1,1, -1,1 };
+    /* The renderer switches back to set 0 even mid-push. Release only after
+     * a whole frame without set 1, and retry a failed allocation next push. */
+    if (!g_next_used) {
+        if (g_fbos[FBO_ROAD_NEXT]) free_mask_pair(1);
+        g_next_shared = 0;
+    } else if (g_next_shared) {
+        invalidate_mask_sets();
+    }
     g_mask_skip = 0;                  /* pass 2's blit is a flat draw, never mask painting */
 
     /* Pass 1: FXAA on SSAA FBO → FXAA FBO (same resolution, smoothed edges) */
@@ -2048,13 +2071,22 @@ void render_shutdown(void) {
  * no depth test, no blending, overwrite mode.
  * ================================================================ */
 
+static int mask_slot(int layer, int set) {
+    return layer + (set && !g_next_shared ? FBO_ROAD_NEXT : 0);
+}
+
 static void begin_mask(int fbo_idx) {
     /* A clean set keeps its layers: the caller's painting replays without GPU work (vb_flush
      * only advances the depth bias, as the composite that follows reads it).  So does a held
      * set, which stays dirty and is painted in a later frame. */
+    if (g_mask_set) g_next_used = 1;
     g_mask_skip = !g_set_dirty[g_mask_set] || g_mask_hold;
     if (!g_mask_skip) {
-        fbo_bind(fbo_idx + 2 * g_mask_set);
+        /* The current maneuver has already been composited. Under memory
+         * pressure its pair can be reused if we repaint both next frame. */
+        if (g_mask_set && !g_fbos[FBO_ROAD_NEXT] && !g_next_shared)
+            g_next_shared = allocate_mask_pair(1) < 0;
+        fbo_bind(mask_slot(fbo_idx, g_mask_set));
         g_mask_paints++;
         if (fbo_idx == FBO_ROAD) g_set_road[g_mask_set] = 1;
         else g_set_route[g_mask_set] = 1;
@@ -2132,7 +2164,7 @@ void render_begin_route_mask(void) {
 static int composite_layer(int layer, const int *painted) {
     int set = g_mask_set;
     if (!painted[set] && set == 1 && painted[0]) set = 0;
-    return painted[set] ? layer + 2 * set : -1;
+    return painted[set] ? mask_slot(layer, set) : -1;
 }
 
 /* The road FBO supplies fill and border RGB for one lit ground-plane quad. */
@@ -2140,8 +2172,9 @@ static void composite_road_layer(void) {
     const material_preset_t *preset = material_preset(RENDER_MAT_ROAD_ASPHALT);
     int road = composite_layer(FBO_ROAD, g_set_road);
 
+    if (road < 0) return;
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, g_fbo_texs[road >= 0 ? road : FBO_ROAD + 2 * g_mask_set]);
+    glBindTexture(GL_TEXTURE_2D, g_fbo_texs[road]);
     glUniform1i(g_uni_tex, 0);
     glUniform1f(g_uni_tex_mode, 7.0f);
 
@@ -2171,6 +2204,7 @@ static void composite_road_layer(void) {
 }
 
 void render_composite(void) {
+    if (g_mask_set) g_next_used = 1;
     /* Composite to screen as 3D quads with materials + perspective */
     use_lit_program();
     glEnable(GL_DEPTH_TEST);
