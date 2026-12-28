@@ -8,8 +8,8 @@
  * "altScreen" (map05: without them the phone tears the session down).  Stock has no type-111
  * support: a SETUP mixing the cluster stream with others reaches stock without it, and the
  * reply gains the stream with this module's receiver port, then showUI and forceKeyFrame.
- * The receiver decrypts the video as stock does its own screen's (stock's key derivation and
- * AES-128-CTR) and hands every access unit to the renderer through the frame ring
+ * The receiver decrypts wired video with stock's AES-128-CTR and authenticates wireless video
+ * with the paired session's stream key. It hands each access unit to the renderer through the frame ring
  * (common/cluster_video_ring.h), never waiting for it.  The bus says when the stream is live
  * (EVT_MOST_MAP_VIDEO); the renderer's key-frame requests become forceKeyFrame, Java's
  * steering-wheel zoom (CMD_MOST_MAP_ZOOM) changeMapZoomLevel and the MMI's night mode

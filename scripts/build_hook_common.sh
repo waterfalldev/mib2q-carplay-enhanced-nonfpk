@@ -143,6 +143,13 @@ carplay_build_hook() {
 
     HOOK_AUDIO='"$HOOK_AUDIO"'
     HOOK_WIRELESS='"$HOOK_WIRELESS"'
+    if [ "$HOOK_WIRELESS" = 1 ]; then
+        mkdir -p /src/wireless/daemon/src /src/build/wireless-codecs/opus-1.5.2 /src/build/wireless-codecs/opus-qnx/.libs
+        cp /host/wireless/daemon/src/file_mfi.[ch] /src/wireless/daemon/src/
+        cp -a /host/wireless/receiver_bridge /host/wireless/si /src/wireless/
+        cp -a /host/build/wireless-codecs/opus-1.5.2/include /src/build/wireless-codecs/opus-1.5.2/
+        cp /host/build/wireless-codecs/opus-qnx/.libs/libopus.a /src/build/wireless-codecs/opus-qnx/.libs/
+    fi
     EXTRA_OBJS=""; EXTRA_CC=""
 
     if [ "$HOOK_AUDIO" = "1" ]; then

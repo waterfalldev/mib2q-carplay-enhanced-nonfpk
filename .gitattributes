@@ -1,5 +1,6 @@
 # Sources stay LF on Windows checkouts.
 *.sh text eol=lf
+*.env text eol=lf
 *.patch text eol=lf
 *.java text eol=lf
 *.c text eol=lf
