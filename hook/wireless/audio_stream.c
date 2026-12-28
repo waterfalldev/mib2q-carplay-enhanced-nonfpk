@@ -354,3 +354,13 @@ exit:
     pthread_mutex_unlock(&tx_lock);
     return err;
 }
+
+/* Stock-audio builds still need wireless format negotiation. */
+#if defined(HOOK_AUDIO) && !HOOK_AUDIO
+HOOK_EXPORT uint32_t AirPlayAudioFormatToASBD(uint64_t fmt,uint32_t *asbd,uint32_t *bits)
+{
+    pthread_once(&jb_once,resolve_jb);
+    if(cp_wireless_audio_asbd(fmt,asbd,bits)) return 0;
+    return real_jb.to_asbd?real_jb.to_asbd(fmt,asbd,bits):(uint32_t)kUnsupportedErr;
+}
+#endif

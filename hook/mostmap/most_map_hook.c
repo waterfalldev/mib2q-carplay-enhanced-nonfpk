@@ -9,6 +9,11 @@
 #include "../altscreen/avcc_frame.h"
 #include "../../common/cluster_video_ring.h"
 #include "../../common/alt_timing_stats.h"
+#ifdef CARPLAY_WIRELESS_ALT
+#include "../wireless/media.h"
+#include "../wireless/paired_screen_crypto.h"
+#include "../wireless/wireless_hook.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -95,6 +100,9 @@ static void most_map_on_server_info(void *session, void **info) {
     int ok, main_mode, cluster_mode;
     if (!cf) return;
     main_mode = remember_main_display(cf, session, *info, cf_get(cf, *info, "displays"));
+#ifdef CARPLAY_WIRELESS_ALT
+    if (cp_dio_owner_is_wireless() && !cp_media_alt_available()) return;
+#endif
     if (!(copy = cf->plist_create_deep_copy(NULL, *info, CF_PLIST_MUTABLE_ALL))) return;
     if ((displays = cf_get(cf, copy, "displays"))) {
         extended = cf->array_create_mutable_copy(NULL, 0, displays);
@@ -256,7 +264,31 @@ static int remember_main_display(const cflite_t *cf, void *session, cf_ref_t inf
     return night;
 }
 
-static void hold_session(const cflite_t *cf, void *session) {
+#ifdef CARPLAY_WIRELESS_ALT
+static uint8_t g_paired_key[32];
+static struct sockaddr_storage g_paired_peer;
+static int g_paired_pending;
+
+static void erase_key(uint8_t key[32]) {
+    volatile uint8_t *byte = key;
+    size_t i;
+    for (i = 0; i < 32; ++i) byte[i] = 0;
+}
+
+static int same_peer(const struct sockaddr_storage *a, const struct sockaddr_storage *b) {
+    if (a->ss_family != b->ss_family) return 0;
+    if (a->ss_family == AF_INET)
+        return ((const struct sockaddr_in *)a)->sin_addr.s_addr == ((const struct sockaddr_in *)b)->sin_addr.s_addr;
+    if (a->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)a, *b6 = (const struct sockaddr_in6 *)b;
+        return a6->sin6_scope_id == b6->sin6_scope_id && !memcmp(&a6->sin6_addr, &b6->sin6_addr, sizeof(a6->sin6_addr));
+    }
+    return 0;
+}
+#endif
+
+static void hold_session(const cflite_t *cf, void *session, const uint8_t *key,
+                         const struct sockaddr_storage *peer) {
     void *release = NULL;
     cf->retain(session);
     pthread_mutex_lock(&g_session_lock);
@@ -266,6 +298,18 @@ static void hold_session(const cflite_t *cf, void *session) {
     ++g_session_hold;
     command_generation_locked(1);
     g_session_since = now_ns();
+#ifdef CARPLAY_WIRELESS_ALT
+    g_paired_pending = key != NULL;
+    if (key) {
+        memcpy(g_paired_key, key, sizeof(g_paired_key));
+        g_paired_peer = *peer;
+    } else {
+        erase_key(g_paired_key);
+    }
+#else
+    (void)key;
+    (void)peer;
+#endif
     pthread_mutex_unlock(&g_session_lock);
     if (release) cf->release(release);
 }
@@ -289,6 +333,10 @@ static void drop_session(uint32_t hold, int expired, const char *why) {
         session = g_session;
         g_session = NULL;
         command_generation_locked(0);
+#ifdef CARPLAY_WIRELESS_ALT
+        g_paired_pending = 0;
+        erase_key(g_paired_key);
+#endif
     }
     replaced = g_session_replaced;
     g_session_replaced = NULL;
@@ -793,6 +841,12 @@ typedef struct {
     ctr_update_fn ctr_update;
     ctr_final_fn ctr_final;
     int length_size;                /* bytes before each NAL unit, from the avcC record */
+#ifdef CARPLAY_WIRELESS_ALT
+    int paired;
+    uint64_t keyframe_sent_ms;     /* cleared by a valid map frame */
+    uint8_t paired_key[32];
+    cp_screen_crypto paired_crypto;
+#endif
 } alt_rx_t;
 
 /* Allow the first request and retry while either map frames or other phone
@@ -807,6 +861,15 @@ static void request_keyframe(alt_rx_t *rx, uint64_t now) {
         session = (void *)cf->retain(g_session);
     pthread_mutex_unlock(&g_session_lock);
     if (!session) return;
+#ifdef CARPLAY_WIRELESS_ALT
+    if (rx->paired) {
+        if (rx->keyframe_sent_ms && cp_wireless_peer_idle_since(session, rx->keyframe_sent_ms)) {
+            cf->release(session);
+            return;
+        }
+        rx->keyframe_sent_ms = now_ns() / 1000000u;
+    }
+#endif
     if (alt_recovery_request(&rx->recovery, rx->stream, ALT_KEYFRAME_RECOVERY, now))
         schedule_command(cf, session, MAP_KEYFRAME, 0);
     else cf->release(session);
@@ -848,7 +911,7 @@ static void recover_stream(alt_rx_t *rx) {
     if (rx->key_pending) {
         request_keyframe(rx, now);
         /* A silent start has no renderer yet to ask again. Retry only
-         * on the shared schedule while waiting for the first frame. */
+         * on the shared schedule and stop on a quiet wireless peer. */
         if (!rx->live && rx->recovery.request_due_us > now)
             rx->bootstrap_due = rx->recovery.request_due_us;
     }
@@ -929,6 +992,16 @@ static void on_codec(alt_rx_t *rx, const uint8_t *p, size_t n) {
 
 static void on_frame(alt_rx_t *rx, uint8_t *p, size_t n) {
     alt_avcc_frame_t frame;
+#ifdef CARPLAY_WIRELESS_ALT
+    if (rx->paired) {
+        uint32_t length = (uint32_t)n;
+        if (cp_screen_open(&rx->paired_crypto, rx->paired_key, rx->header, p, &length, cp_pair_open) != 0) {
+            LOG_WARN(LOG_MODULE, "cluster paired video authentication failed");
+            return;
+        }
+        n = length;
+    } else
+#endif
     {
         if (!rx->crypto) rx_crypto_start(rx);
         if (rx->crypto < 0 || rx->ctr_update(rx->context, p, n, p) != 0) return;
@@ -941,6 +1014,9 @@ static void on_frame(alt_rx_t *rx, uint8_t *p, size_t n) {
         rx->key_pending = 0;
     }
     if (!rx->frames++) LOG_WARN(LOG_MODULE, "cluster stream decrypted: first H.264 frame");
+#ifdef CARPLAY_WIRELESS_ALT
+    rx->keyframe_sent_ms = 0;
+#endif
     if (!rx->live && rx->stream) publish_live(rx, 1);
 }
 
@@ -987,7 +1063,7 @@ static void rx_feed(alt_rx_t *rx, const uint8_t *p, size_t n) {
  * (a newer one means the older is dead).  Every ALT_POLL_MS it also forwards the renderer's
  * key-frame requests and ends a session stock or a new phone session ended. */
 
-static alt_rx_t *start_connection(int fd) {
+static alt_rx_t *start_connection(int fd, int paired, const struct sockaddr_storage *peer) {
     alt_rx_t *rx = (alt_rx_t *)calloc(1, sizeof(*rx));
     if (!rx) {
         close(fd);
@@ -997,6 +1073,23 @@ static alt_rx_t *start_connection(int fd) {
     rx->framed = 1;
     rx->length_size = 4;
     pthread_mutex_lock(&g_session_lock);
+#ifdef CARPLAY_WIRELESS_ALT
+    if (paired) {
+        if (!g_session || g_end_hold == g_session_hold || !g_paired_pending || !same_peer(peer, &g_paired_peer)) {
+            pthread_mutex_unlock(&g_session_lock);
+            close(fd);
+            free(rx);
+            return NULL;
+        }
+        rx->paired = 1;
+        memcpy(rx->paired_key, g_paired_key, sizeof(rx->paired_key));
+        g_paired_pending = 0;
+        erase_key(g_paired_key);
+    }
+#else
+    (void)paired;
+    (void)peer;
+#endif
     g_session_since = 0;
     rx->hold = g_session_hold;
     pthread_mutex_unlock(&g_session_lock);
@@ -1012,12 +1105,20 @@ static void end_connection(alt_rx_t *rx, const char *why, int keep_session) {
     if (!keep_session) drop_session(rx->hold, 0, "its stream ended");
     close(rx->fd);
     free(rx->payload);
+#ifdef CARPLAY_WIRELESS_ALT
+    erase_key(rx->paired_key);
+#endif
     free(rx);
 }
 
 static void *sink_thread(void *arg) {
     static uint8_t buf[16384];
     int listener = (int)(intptr_t)arg;
+#ifdef CARPLAY_WIRELESS_ALT
+    const int paired = cp_dio_owner_is_wireless();
+#else
+    const int paired = 0;
+#endif
     alt_rx_t *rx = NULL;
     for (;;) {
         struct pollfd fds[2];
@@ -1042,6 +1143,12 @@ static void *sink_thread(void *arg) {
             if (got > 0) {
                 rx->total += got;
                 rx_feed(rx, buf, (size_t)got);
+#ifdef CARPLAY_WIRELESS_ALT
+                if (rx->paired_crypto.failed) {
+                    end_connection(rx, "failed authentication", 0);
+                    rx = NULL;
+                }
+#endif
             } else if (got == 0 || (errno != EINTR && errno != EAGAIN)) {
                 end_connection(rx, got == 0 ? "closed" : "failed", 0);
                 rx = NULL;
@@ -1054,7 +1161,7 @@ static void *sink_thread(void *arg) {
             if (conn >= 0) {
                 alt_rx_t *next;
                 fcntl(conn, F_SETFD, FD_CLOEXEC);
-                next = start_connection(conn);
+                next = start_connection(conn, paired, &peer);
                 if (next) {
                     if (rx) end_connection(rx, "replaced by a new connection", 1);
                     rx = next;
@@ -1064,7 +1171,7 @@ static void *sink_thread(void *arg) {
                         rx->bootstrap_due = alt_timing_now_us() + ALT_BOOTSTRAP_US;
                         alt_recovery_reset(&rx->recovery, rx->stream);
                     }
-                    LOG_WARN(LOG_MODULE, "cluster stream connected (ring stream %u)", rx->stream);
+                    LOG_WARN(LOG_MODULE, "cluster %sstream connected (ring stream %u)", paired ? "paired " : "", rx->stream);
                 }
             } else if (errno != EINTR && errno != ECONNABORTED && errno != EAGAIN) {
                 LOG_WARN(LOG_MODULE, "cluster stream accept failed errno=%d; receiver stops", errno);
@@ -1077,16 +1184,19 @@ static void *sink_thread(void *arg) {
     }
 }
 
-/* lsm-pf passes TCP into carplay0 only on the ALT_STREAM_PORTS (and stock's own): the first
- * free one.  IPv6, as the phone uses; IPv4 only where there is no IPv6 (host tests). */
-static int start_sink(void) {
-    static const int ports[] = ALT_STREAM_PORTS;
+/* Pick a port the firmware firewall admits on the session's interface. The paired
+ * listener uses the control connection's address family. Wired prefers IPv6. */
+static int start_sink(int family, int paired) {
+    static const int wired_ports[] = ALT_STREAM_PORTS;
+    static const int paired_ports[] = {6031, 7100, 7000, 7001, 6100};
+    const int *ports = paired ? paired_ports : wired_ports;
+    size_t count = paired ? sizeof(paired_ports) / sizeof(paired_ports[0]) : sizeof(wired_ports) / sizeof(wired_ports[0]);
     struct sockaddr_in6 a6;
     struct sockaddr_in a4;
     struct sockaddr *addr = (struct sockaddr *)&a6;
     socklen_t length = sizeof(a6);
     pthread_t thread;
-    int fd = socket(AF_INET6, SOCK_STREAM, 0), reuse = 1;
+    int fd = socket(family, SOCK_STREAM, 0), reuse = 1;
     size_t i;
     memset(&a6, 0, sizeof(a6));
     memset(&a4, 0, sizeof(a4));
@@ -1094,38 +1204,46 @@ static int start_sink(void) {
     a6.sin6_addr = in6addr_any;
     a4.sin_family = AF_INET;
     a4.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (fd < 0 && errno == EAFNOSUPPORT) {
-        fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (!paired && fd < 0 && errno == EAFNOSUPPORT) {
+        family = AF_INET;
+        fd = socket(family, SOCK_STREAM, 0);
+    }
+    if (family == AF_INET) {
         addr = (struct sockaddr *)&a4;
         length = sizeof(a4);
     }
     if (fd < 0) return 0;
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    for (i = 0; i < sizeof(ports) / sizeof(ports[0]); ++i) {
+    for (i = 0; i < count; ++i) {
         a6.sin6_port = a4.sin_port = htons((uint16_t)ports[i]);
         if (bind(fd, addr, length) == 0) break;
-        if (errno != EADDRINUSE) i = sizeof(ports) / sizeof(ports[0]);
+        if (errno != EADDRINUSE) {
+            i = count;
+            break;
+        }
     }
-    if (i == sizeof(ports) / sizeof(ports[0]) || listen(fd, 2) != 0
+    if (i == count || listen(fd, 2) != 0
             || pthread_create(&thread, NULL, sink_thread, (void *)(intptr_t)fd) != 0) {
         LOG_WARN(LOG_MODULE, "cluster stream receiver unavailable errno=%d", errno);
         close(fd);
         return 0;
     }
     pthread_detach(thread);
-    LOG_WARN(LOG_MODULE, "cluster stream receiver listening on port %d", ports[i]);
+    LOG_WARN(LOG_MODULE, "cluster %sstream receiver listening on IPv%d port %d",
+             paired ? "paired " : "", family == AF_INET ? 4 : 6, ports[i]);
     return ports[i];
 }
 
 /* The receiver's port, started on first use; 0 when it cannot listen (retried next time). */
-static int sink_port(void) {
+static int sink_port(int family, int paired) {
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    static int port;
+    static int wired_port, paired_v4_port, paired_v6_port;
+    int *port = !paired ? &wired_port : family == AF_INET ? &paired_v4_port : &paired_v6_port;
     pthread_mutex_lock(&lock);
-    if (!port) port = start_sink();
+    if (!*port) *port = start_sink(family, paired);
     pthread_mutex_unlock(&lock);
-    return port;
+    return *port;
 }
 
 /* ---- SETUP replies */
@@ -1151,9 +1269,15 @@ static cf_ref_t text_ref(const cflite_t *cf, const char *text) {
  * omits type 111, and the phone then tears the session down: map06). */
 static void most_map_on_setup_response(hook_setup_ctx_t *setup) {
     const cflite_t *cf = cflite();
-    cf_ref_t streams, stream;
+    cf_ref_t streams, stream, descriptor = NULL;
     long i, count;
-    int port, ok, asked = 0;
+    int port, ok, family = AF_INET6, paired = 0;
+#ifdef CARPLAY_WIRELESS_ALT
+    uint8_t key[32];
+    struct sockaddr_storage peer;
+    paired = cp_dio_owner_is_wireless();
+    if (paired && !cp_media_alt_available()) return;
+#endif
     if (!cf || setup->result != 0 || !setup->response) return;
     append_to_reply(cf, setup->response, "enabledFeatures", text_ref(cf, "viewAreas"));
     append_to_reply(cf, setup->response, "enabledFeatures", text_ref(cf, "altScreen"));
@@ -1163,14 +1287,36 @@ static void most_map_on_setup_response(hook_setup_ctx_t *setup) {
         cf_ref_t item = cf->array_get_value_at_index(streams, i);
         int64_t type = cf_get_int64(cf, item, "type", &ok);
         if (ok && type == 110) main_display_started(cf, setup->session);
-        if (ok && type == ALT_STREAM_TYPE) asked = 1;
+        if (ok && type == ALT_STREAM_TYPE && !descriptor) descriptor = item;
     }
-    if (!asked || !setup->session || !(port = sink_port()) || !(stream = cf_dictionary(cf))) return;
+    if (!descriptor || !setup->session) return;
+#ifdef CARPLAY_WIRELESS_ALT
+    if (paired) {
+        family = cp_wireless_control_peer(setup->session, &peer);
+        if (family != AF_INET && family != AF_INET6) return;
+    }
+#endif
+    if (!(port = sink_port(family, paired)) || !(stream = cf_dictionary(cf))) return;
+#ifdef CARPLAY_WIRELESS_ALT
+    if (paired) {
+        int ok;
+        uint64_t id = (uint64_t)cf_get_int64(cf, descriptor, "streamConnectionID", &ok);
+        if (!ok || cp_media_alt_claim(setup->session, id, key) != 0) {
+            LOG_WARN(LOG_MODULE, "cluster stream has no fresh paired video key");
+            cf->release(stream);
+            return;
+        }
+        hold_session(cf, setup->session, key, &peer);
+        erase_key(key);
+    } else
+#endif
+    {
+        hold_session(cf, setup->session, NULL, NULL);
+    }
     cf_set_int64(cf, stream, "type", ALT_STREAM_TYPE);
     cf_set_int64(cf, stream, "dataPort", port);
     append_to_reply(cf, setup->response, "streams", stream);
     LOG_WARN(LOG_MODULE, "SETUP %u reply: the cluster stream's data port is %d", setup->sequence, port);
-    hold_session(cf, setup->session);
     schedule_command(cf, (void *)cf->retain(setup->session), MAP_SHOW_UI, 0);
 }
 
