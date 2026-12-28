@@ -159,7 +159,7 @@
                                         /* responseUpdateMainAudioType ACK     */
 #define CMD_MOST_MAP_ZOOM       0x0122  /* binary [int8 signed MapScale step]: */
                                         /* changeMapZoomLevel for the MOST map  */
-#define CMD_MOST_MAP_APPEARANCE 0x0123  /* binary [u8 night 0/1]: setNightMode  */
+#define CMD_MOST_MAP_APPEARANCE 0x0123  /* binary [night, explicit selection, BAP colour (0 day, 1 night, 2 auto)]  */
                                         /* for the MOST map's cluster display  */
 /* NOTE: dispatchable inbound types must be < MAX_TYPES in bus.c (grown to      */
 /* cover this 0x11x..0x12x block).                                              */

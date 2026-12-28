@@ -22,7 +22,6 @@
 #define CD_COMPONENT     "OMX.qcom.video.decoder.avc"
 #define CD_WIDTH         800                         /* the cluster display the hook advertises */
 #define CD_HEIGHT        298
-#define CD_FPS           30
 #define CD_INPUT_BUFFERS 8                           /* at least; the decoder may want more */
 #define CD_OUTPUT_EXTRA  2                           /* beyond the decoder's minimum: one shown, one copied */
 #ifndef CD_STATE_WAIT_MS

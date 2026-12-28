@@ -19,14 +19,12 @@
 #define MOST_MAP_HOOK_H
 
 #include "../framework/hook_framework.h"
+#include "../../common/most_map_fps.h"
 
 #define ALT_PACKET_MAX          (2 * 1024 * 1024)          /* largest payload accepted (map11: 43 KB) */
 /* TCP ports lsm-pf lets in on carplay0 that stock never binds (it binds 5000, 5001, 6030):
  * map07-map10 offered others and the phone never got through. */
 #define ALT_STREAM_PORTS        { 7100, 7000, 7001, 6200, 6100, 6001, 6000, 5010 }
-#ifndef ALT_NIGHT_TOGGLE_MS
-#define ALT_NIGHT_TOGGLE_MS     1000                       /* after showUI: the opposite night mode, then the MMI's */
-#endif
 #ifndef ALT_SHOW_UI_DELAY_MS
 #define ALT_SHOW_UI_DELAY_MS    1000                       /* showUI after the stream's SETUP reply */
 #endif
@@ -47,8 +45,6 @@
 #define ALT_SAFE_Y              0
 #define ALT_SAFE_WIDTH          500
 #define ALT_SAFE_HEIGHT         278
-/* Match MostPresentation.CARPLAY_MAP_RATE for the 800x298 MOST stream. */
-#define ALT_MAX_FPS             15
 #define ALT_PIXELS_PER_MM       5                          /* physical size estimate */
 #define ALT_DISPLAY_FEATURES    2                          /* knob-driven, as the reference */
 #define ALT_PRIMARY_INPUT       3                          /* knob, as the reference */

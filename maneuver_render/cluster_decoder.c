@@ -1,18 +1,16 @@
 /* The cluster stream's hardware decoder (cluster_decoder.h). */
 #include "cluster_decoder.h"
+#include "../common/most_map_fps.h"
 #include "h264_sps.h"
 #include "alt_monotonic_condition.h"
 
 #include <dlfcn.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 
 /* OpenMAX IL 1.1 as the MU1329 core speaks it (stock libairplay: nVersion 0x101, a 96-byte
  * port definition on ARM).  Only what this file uses. */
@@ -131,23 +129,9 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
  * cannot stretch them; open_decoder switches it over before any callback or wait. */
 static alt_monotonic_condition_t g_changed = { .fallback = PTHREAD_COND_INITIALIZER, .active = &g_changed.fallback };
 
-/* A byte per new picture wakes cluster_decoder_wait; poll()'s relative timeout keeps it off the
- * wall clock.  Non-blocking both ends: a full pipe already means "wake". */
-static pthread_once_t g_wake_once = PTHREAD_ONCE_INIT;
-static int g_wake[2] = { -1, -1 };
-
-static void wake_open(void) {
-    int i;
-    if (pipe(g_wake) != 0) {
-        fprintf(stderr, "cluster_decoder: no wake pipe (errno=%d); pictures wait for the next frame\n", errno);
-        g_wake[0] = g_wake[1] = -1;
-        return;
-    }
-    for (i = 0; i < 2; ++i) {
-        fcntl(g_wake[i], F_SETFL, fcntl(g_wake[i], F_GETFL, 0) | O_NONBLOCK);
-        fcntl(g_wake[i], F_SETFD, FD_CLOEXEC);
-    }
-}
+/* One map thread consumes the newest picture. A burst while it is copying
+ * needs no queued notifications: the serial is checked under the same lock. */
+static alt_monotonic_condition_t g_picture = { .fallback = PTHREAD_COND_INITIALIZER, .active = &g_picture.fallback };
 
 static uint64_t monotonic_ns(void) { return alt_timing_now_us() * 1000u; }
 
@@ -174,7 +158,6 @@ static int on_empty_done(omx_component_t *c, void *app, omx_header_t *h) {
 /* The newest picture stays out until a newer one replaces it, and one being copied until its
  * copy ends; the rest go back (poll).  A new picture wakes cluster_decoder_wait. */
 static int on_fill_done(omx_component_t *c, void *app, omx_header_t *h) {
-    int fresh = 0;
     (void)c; (void)app;
     pthread_mutex_lock(&g_lock);
     if (h->filled_len && g.state == OMX_STATE_EXECUTING) {
@@ -187,16 +170,11 @@ static int on_fill_done(omx_component_t *c, void *app, omx_header_t *h) {
         g.newest_at = now;
         ++g.serial;
         ++g.pictures;
-        fresh = 1;
+        pthread_cond_signal(g_picture.active);
     } else if (g.n_returns < CD_MAX_BUFFERS) {
         g.returns[g.n_returns++] = h;
     }
     pthread_mutex_unlock(&g_lock);
-    if (fresh && g_wake[1] >= 0) {
-        static const char one = 1;
-        ssize_t n = write(g_wake[1], &one, 1);
-        (void)n;
-    }
     return 0;
 }
 
@@ -256,7 +234,7 @@ static int port_set(omx_port_t *p, uint32_t port, uint32_t count, uint32_t extra
     if ((e = port_get(p, port)) != 0) return e;
     p->video.width = CD_WIDTH;
     p->video.height = CD_HEIGHT;
-    p->video.framerate_q16 = CD_FPS << 16;
+    p->video.framerate_q16 = (uint32_t)MOST_MAP_FPS << 16;
     p->video.compression = port == OMX_PORT_IN ? OMX_CODING_AVC : 0;
     if (port == OMX_PORT_OUT) p->video.color = CD_TILE_4X2;
     if (count < p->count_min + extra) count = p->count_min + extra;
@@ -387,7 +365,6 @@ static int open_decoder(uint32_t stream) {
     int e;
     if (!load_core()) return -1;
     (void)alt_condition_init(&g_changed);
-    pthread_once(&g_wake_once, wake_open);      /* before any callback can write to it */
     pthread_mutex_lock(&g_lock);
     g.state = OMX_STATE_LOADED;
     g.port_changed = 0;
@@ -587,28 +564,26 @@ int cluster_decoder_copy(unsigned *serial, uint8_t *y, int y_stride, uint8_t *uv
 }
 
 int cluster_decoder_wait(unsigned serial, int64_t ns) {
-    const uint64_t deadline = monotonic_ns() + (uint64_t)(ns > 0 ? ns : 0);
-    pthread_once(&g_wake_once, wake_open);
-    for (;;) {
-        char drain[64];
-        struct pollfd pfd;
-        uint64_t now;
-        int64_t left;
-        if (g_wake[0] >= 0) while (read(g_wake[0], drain, sizeof(drain)) > 0) { }
-        if (cluster_decoder_fresh(serial)) return 1;
-        now = monotonic_ns();
-        left = now < deadline ? (int64_t)(deadline - now) : 0;
-        if (left <= 0) return 0;
-        if (g_wake[0] < 0 || left < 1000000) {          /* no pipe, or under poll()'s millisecond */
-            struct timespec t = { (time_t)(left / 1000000000), (long)(left % 1000000000) };
-            while (nanosleep(&t, &t) != 0 && errno == EINTR) { }
-            return cluster_decoder_fresh(serial);
+    const uint64_t deadline = alt_timing_now_us() + (ns > 0 ? (uint64_t)ns / 1000u : 0);
+    int fresh;
+    pthread_mutex_lock(&g_lock);
+    if (alt_condition_init(&g_picture) != 0) {
+        /* No monotonic condition support. Avoid a tight loop or a wall-clock timeout. */
+        pthread_mutex_unlock(&g_lock);
+        while (!cluster_decoder_fresh(serial)) {
+            uint64_t now = alt_timing_now_us();
+            struct timespec pause = { 0, 1000000L };
+            if (!now || now >= deadline) break;
+            if (deadline - now < 1000u) pause.tv_nsec = (long)(deadline - now) * 1000L;
+            nanosleep(&pause, NULL);
         }
-        pfd.fd = g_wake[0];
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        (void)poll(&pfd, 1, (int)(left / 1000000));
+        return cluster_decoder_fresh(serial);
     }
+    while ((!g.newest || g.serial == serial) &&
+           alt_condition_wait_until(&g_picture, &g_lock, deadline) == 0) { }
+    fresh = g.newest && g.serial != serial;
+    pthread_mutex_unlock(&g_lock);
+    return fresh;
 }
 
 int cluster_decoder_fresh(unsigned serial) {

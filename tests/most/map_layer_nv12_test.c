@@ -24,7 +24,7 @@
 static unsigned char g_y[H][W + PAD], g_uv[H / 2][W + PAD];
 static unsigned g_fake_window = 7, g_decoder_serial;
 static int g_have_window = 1, g_posts, g_wanted = -1, g_copy_ok = 1, g_buffer_ok = 1;
-static int g_waits, g_arrive_on_wait;
+static int g_waits, g_arrive_on_wait, g_demand_calls, g_fresh_checks;
 
 int platform_map_window(int *w, int *h, unsigned *window) {
     *w = W;
@@ -42,8 +42,8 @@ int platform_map_nv12_buffer(unsigned char **y, int *y_stride, unsigned char **u
 int platform_map_nv12_post(void) { ++g_posts; return 1; }
 static int g_map_checks, g_map_recovers;
 void platform_map_check(int recover) { if (recover) ++g_map_recovers; else ++g_map_checks; }
-void cluster_video_want(int wanted) { g_wanted = wanted; }
-int cluster_decoder_fresh(unsigned serial) { return g_decoder_serial && g_decoder_serial != serial; }
+void cluster_video_want(int wanted) { ++g_demand_calls; g_wanted = wanted; }
+int cluster_decoder_fresh(unsigned serial) { ++g_fresh_checks; return g_decoder_serial && g_decoder_serial != serial; }
 int cluster_decoder_copy(unsigned *serial, uint8_t *y, int y_stride, uint8_t *uv, int uv_stride, int w, int h) {
     int row;
     if (!g_decoder_serial || *serial == g_decoder_serial) return 0;
@@ -122,8 +122,10 @@ int main(void) {
         map_layer_tick();
         g_posts = g_waits = 0;
         g_arrive_on_wait = 3;
+        g_demand_calls = g_fresh_checks = 0;
         clock_gettime(CLOCK_MONOTONIC, &start);
         map_layer_sleep(30 * 1000000LL);
+        check(g_demand_calls == 0 && g_fresh_checks == 1, "no redundant demand or freshness checks after wake");
         check(g_posts == 3 && g_waits == 4 && picture_is(g_decoder_serial) && ms_since(&start) >= 25,
               "the loop's sleep posts each of 3 pictures as it arrives, then sleeps out its 30 ms (%d)",
               (int)ms_since(&start));

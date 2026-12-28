@@ -55,7 +55,7 @@ static cf_ref_t cluster_display(const cflite_t *cf) {
     cf->release(area);
     cf_set_cstring(cf, display, "uuid", ALT_DISPLAY_UUID);
     cf_set_int64(cf, display, "type", ALT_STREAM_TYPE);
-    cf_set_int64(cf, display, "maxFPS", ALT_MAX_FPS);
+    cf_set_int64(cf, display, "maxFPS", MOST_MAP_FPS);
     cf_set_int64(cf, display, "widthPixels", ALT_WIDTH);
     cf_set_int64(cf, display, "heightPixels", ALT_HEIGHT);
     cf_set_int64(cf, display, "widthPhysical", (ALT_WIDTH + ALT_PIXELS_PER_MM / 2) / ALT_PIXELS_PER_MM);
@@ -69,15 +69,37 @@ static cf_ref_t cluster_display(const cflite_t *cf) {
     return display;
 }
 
-static void remember_main_display(const cflite_t *cf, void *session, cf_ref_t info, cf_ref_t displays);
+static int remember_main_display(const cflite_t *cf, void *session, cf_ref_t info, cf_ref_t displays);
+
+/* Snapshot the effective night bit and override together for /info and
+ * the command worker. -1 means no Java state yet. */
+enum map_theme { AUTO_DAY = 0, AUTO_NIGHT = 1, FIXED_LIGHT = 2, FIXED_DARK = 3 };
+static int g_cluster_theme = -1;
+static int cluster_theme(void) { return __sync_fetch_and_add(&g_cluster_theme, 0); }
+static int mode_of(int theme) { return theme >= 0 ? theme & 1 : 0; }
+
+/* Test mapping. Confirm forced settings against a vehicle trace. */
+static int setting_of(int theme) {
+    return theme == FIXED_LIGHT ? 1 : theme == FIXED_DARK ? 2 : 0;
+}
+
+static void advertise_appearance(const cflite_t *cf, cf_ref_t display, int ui, int map) {
+    if (map < 0) return; /* Do not seed day before stock reports the current mode. */
+    if (ui < 0) ui = mode_of(map);
+    cf_set(cf, display, "nightMode", mode_of(map) ? cf->boolean_true : cf->boolean_false);
+    cf_set_int64(cf, display, "uiAppearanceMode", mode_of(ui));
+    cf_set_int64(cf, display, "uiAppearanceSetting", 0);
+    cf_set_int64(cf, display, "mapAppearanceMode", mode_of(map));
+    cf_set_int64(cf, display, "mapAppearanceSetting", setting_of(map));
+}
 
 static void most_map_on_server_info(void *session, void **info) {
     const cflite_t *cf = cflite();
     cf_ref_t copy, displays, extended = NULL, display = NULL, data;
     int64_t features;
-    int ok;
+    int ok, main_mode, cluster_mode;
     if (!cf) return;
-    remember_main_display(cf, session, *info, cf_get(cf, *info, "displays"));
+    main_mode = remember_main_display(cf, session, *info, cf_get(cf, *info, "displays"));
 #ifdef CARPLAY_WIRELESS_ALT
     if (cp_dio_owner_is_wireless() && !cp_media_alt_available()) return;
 #endif
@@ -93,6 +115,15 @@ static void most_map_on_server_info(void *session, void **info) {
         cf->release(copy);
         return;
     }
+    /* Without its own nightMode the secondary display inherits stock's untargeted
+     * MMI changes, even when the driver has explicitly selected Light or Dark. */
+    cluster_mode = cluster_theme();
+    if (cluster_mode < 0) cluster_mode = main_mode;
+    advertise_appearance(cf, display, main_mode, cluster_mode);
+    if (cf->array_get_count(extended) > 0)
+        advertise_appearance(cf, cf->array_get_value_at_index(extended, 0), main_mode, main_mode);
+    LOG_WARN(LOG_MODULE, "/info UI and main mode=%d cluster map mode=%d setting=%d",
+             main_mode, mode_of(cluster_mode), setting_of(cluster_mode));
     cf->array_append_value(extended, display);
     cf->release(display);
     cf_set(cf, copy, "displays", extended);
@@ -190,15 +221,15 @@ static struct {
     int ready;
 } g_main_display;
 
-static void remember_main_display(const cflite_t *cf, void *session, cf_ref_t info, cf_ref_t displays) {
+static int remember_main_display(const cflite_t *cf, void *session, cf_ref_t info, cf_ref_t displays) {
     cf_ref_t uuid, previous, raw_night;
     int night, ok;
-    if (!session || !displays || cf->array_get_count(displays) < 1) return;
-    uuid = cf_get(cf, cf->array_get_value_at_index(displays, 0), "uuid");
-    if (!uuid) return;
     raw_night = cf_get(cf, info, "nightMode");
     night = cf_get_int64(cf, info, "nightMode", &ok) != 0;
     if (!ok) night = raw_night == cf->boolean_true ? 1 : raw_night == cf->boolean_false ? 0 : -1;
+    if (!session || !displays || cf->array_get_count(displays) < 1) return night;
+    uuid = cf_get(cf, cf->array_get_value_at_index(displays, 0), "uuid");
+    if (!uuid) return night;
     uuid = cf->retain(uuid);
     pthread_mutex_lock(&g_session_lock);
     previous = g_main_display.uuid;
@@ -208,8 +239,10 @@ static void remember_main_display(const cflite_t *cf, void *session, cf_ref_t in
     }
     g_main_display.uuid = uuid;
     if (!g_main_display.stock_update) g_main_display.night = night;
+    night = g_main_display.night;
     pthread_mutex_unlock(&g_session_lock);
     cf_release(cf, previous);
+    return night;
 }
 
 #ifdef CARPLAY_WIRELESS_ALT
@@ -343,20 +376,15 @@ static uint32_t take_end(const char **why) {
 
 typedef void (*command_done_fn)(int status, cf_ref_t response, void *context);
 typedef int (*send_command_fn)(void *session, cf_ref_t command, command_done_fn done, void *context);
-/* `zoom`: signed wheel steps, positive out.  `night`: setNightMode's value, -1 none; a showUI
- * batch sends the MMI's at the time instead. */
-enum main_appearance { NO_MAIN_APPEARANCE, MAIN_APPEARANCE_UPDATE, MAIN_APPEARANCE_START };
+/* Signed wheel steps and a snapshot of the cluster map preference.
+ * A showUI batch uses the latest preference when it runs. */
+enum appearance_event { NO_MAIN_APPEARANCE, MAIN_APPEARANCE_UPDATE, MAIN_APPEARANCE_START, CLUSTER_SELECTION };
 typedef struct alt_commands {
     void *session;
-    int show_ui, keyframe, zoom, night;
-    enum main_appearance main_appearance;
+    int show_ui, keyframe, zoom, map;
+    enum appearance_event appearance;
     struct alt_commands *next;
 } alt_commands_t;
-
-/* The MMI's night mode as Java last reported it (CMD_MOST_MAP_APPEARANCE), -1 until then. */
-static int g_night = -1;
-
-static int mmi_night(void) { return __sync_fetch_and_add(&g_night, 0); }
 
 static void command_done(int status, cf_ref_t response, void *context) {
     (void)response;
@@ -371,14 +399,14 @@ static void command_done(int status, cf_ref_t response, void *context) {
  * missing/failed answers stay dirty until the next ordinary appearance request. */
 static pthread_mutex_t g_theme_lock = PTHREAD_MUTEX_INITIALIZER;
 static void *g_shown_session, *g_theme_session;
-static int g_shown_night = -1, g_theme_night, g_theme_failed, g_theme_sending;
+static int g_shown_map = -1, g_theme_map, g_theme_failed, g_theme_sending;
 static uintptr_t g_theme_serial, g_theme_generation;
 static unsigned g_theme_answered;
 
 static void theme_complete_locked(void) {
     if (g_theme_generation && !g_theme_sending && !g_theme_failed && g_theme_answered == 7u) {
         g_shown_session = g_theme_session;
-        g_shown_night = g_theme_night;
+        g_shown_map = g_theme_map;
     }
 }
 
@@ -399,20 +427,20 @@ static void theme_done(int status, cf_ref_t response, void *context) {
 static void forget_theme(void) {
     pthread_mutex_lock(&g_theme_lock);
     g_theme_generation = 0;
-    g_shown_night = -1;
+    g_shown_map = -1;
     pthread_mutex_unlock(&g_theme_lock);
 }
 
 /* The generation also fences sessions; it is never reused, even if a session address is.
  * If the token space is exhausted, sends continue without caching or callback state. */
-static int begin_theme(void *session, int night, uintptr_t *generation) {
+static int begin_theme(void *session, int map, uintptr_t *generation) {
     int needed;
     pthread_mutex_lock(&g_theme_lock);
-    needed = session != g_shown_session || night != g_shown_night;
+    needed = session != g_shown_session || map != g_shown_map;
     if (needed) {
-        g_shown_night = -1;
+        g_shown_map = -1;
         g_theme_session = session;
-        g_theme_night = night;
+        g_theme_map = map;
         g_theme_answered = 0;
         g_theme_failed = 0;
         g_theme_sending = 1;
@@ -439,11 +467,12 @@ static uintptr_t theme_context(uintptr_t generation, unsigned step) {
 
 /* `zoom_direction`, `night` < 0: none. */
 static int send_command(const cflite_t *cf, send_command_fn send, void *session, const char *type,
-                        const char *url, int zoom_direction, int night, uintptr_t theme) {
+                        const char *url, int zoom_direction, int night, uintptr_t theme, cf_ref_t main_uuid) {
     cf_ref_t command = cf_dictionary(cf), params = cf_dictionary(cf);
     int status = -1;
     if (command && params) {
-        cf_set_cstring(cf, params, "uuid", ALT_DISPLAY_UUID);
+        if (main_uuid) cf_set(cf, params, "uuid", main_uuid);
+        else cf_set_cstring(cf, params, "uuid", ALT_DISPLAY_UUID);
         if (url) cf_set_cstring(cf, params, "url", url);
         if (zoom_direction >= 0) cf_set_int64(cf, params, "zoomDirection", zoom_direction);
         if (night >= 0) cf_set(cf, params, "nightMode", night ? cf->boolean_true : cf->boolean_false);
@@ -452,88 +481,103 @@ static int send_command(const cflite_t *cf, send_command_fn send, void *session,
         status = send(session, command, theme ? theme_done : command_done,
                       theme ? (void *)theme : (void *)type);
     }
-    LOG_WARN(LOG_MODULE, "%s for the cluster display sent (status %d)", type, status);
+    LOG_WARN(LOG_MODULE, "%s for the %s display sent (status %d)", type, main_uuid ? "main" : "cluster", status);
     (void)status;
     cf_release(cf, params);
     cf_release(cf, command);
     return status;
 }
 
-/* At night the phone kept the cluster map dark although setNightMode for the cluster display said
- * day (status 0) with the cluster set to Light.  mapAppearanceUpdate {uuid, appearanceMode,
- * appearanceSetting}, which MHI3's libairplay 450 wraps (ALTSCREEN_RE_HISTORY), turned it light
- * with appearanceMode 0, appearanceSetting 0 (car, 2026-10-24: the first of nine candidates).
- * Night sends appearanceMode 1, inferred from 0 = light. */
-static int send_map_appearance(const cflite_t *cf, send_command_fn send, void *session, int night,
-                               uintptr_t theme, cf_ref_t main_uuid) {
+/* UI follows the MMI. Only the cluster map can have a forced setting. */
+static int send_appearance(const cflite_t *cf, send_command_fn send, void *session, int value,
+                           uintptr_t theme, cf_ref_t main_uuid, int ui) {
+    const char *type = ui ? "uiAppearanceUpdate" : "mapAppearanceUpdate";
     cf_ref_t command = cf_dictionary(cf), params = cf_dictionary(cf);
     int status = -1;
     if (command && params) {
         if (main_uuid) cf_set(cf, params, "uuid", main_uuid);
         else cf_set_cstring(cf, params, "uuid", ALT_DISPLAY_UUID);
-        cf_set_int64(cf, params, "appearanceMode", night ? 1 : 0);
-        cf_set_int64(cf, params, "appearanceSetting", 0);
-        cf_set_cstring(cf, command, "type", "mapAppearanceUpdate");
+        cf_set_int64(cf, params, "appearanceMode", mode_of(value));
+        cf_set_int64(cf, params, "appearanceSetting", setting_of(value));
+        cf_set_cstring(cf, command, "type", type);
         cf_set(cf, command, "params", params);
         status = send(session, command, theme ? theme_done : command_done,
-                      theme ? (void *)theme : (void *)"mapAppearanceUpdate");
+                      theme ? (void *)theme : (void *)type);
     }
-    LOG_WARN(LOG_MODULE, "mapAppearanceUpdate appearanceMode %d for the %s display sent (status %d)",
-             night ? 1 : 0, main_uuid ? "main" : "cluster", status);
+    LOG_WARN(LOG_MODULE, "%s mode=%d setting=%d display=%s status=%d",
+             type, mode_of(value), setting_of(value), main_uuid ? "main" : "cluster", status);
     (void)status;
     cf_release(cf, params);
     cf_release(cf, command);
     return status;
 }
 
+/* Dashboard can start before a map app opens. Set the display and its map to
+ * the same current MMI mode without toggling the main screen through its opposite. */
+static void sync_main_appearance(const cflite_t *cf, send_command_fn send, void *session) {
+    int night = -1;
+    cf_ref_t uuid = NULL;
+    pthread_mutex_lock(&g_session_lock);
+    if (send && g_main_display.session == session && g_main_display.ready &&
+            g_main_display.night >= 0 && g_main_display.uuid) {
+        uuid = cf->retain(g_main_display.uuid);
+        night = g_main_display.night;
+    }
+    pthread_mutex_unlock(&g_session_lock);
+    if (uuid) {
+        send_command(cf, send, session, "setNightMode", NULL, -1, night, 0, uuid);
+        send_appearance(cf, send, session, night, 0, uuid, 1);
+        send_appearance(cf, send, session, night, 0, uuid, 0);
+        cf->release(uuid);
+    }
+}
+
 static void run_commands(const cflite_t *cf, send_command_fn send, const alt_commands_t *c) {
-    int i, night = c->night;
+    int i, map = c->map, ui = -1;
     uintptr_t generation;
-    if (c->show_ui || c->main_appearance == MAIN_APPEARANCE_START) {
+    if (c->show_ui || c->appearance == MAIN_APPEARANCE_START) {
         struct timespec delay = { ALT_SHOW_UI_DELAY_MS / 1000, (ALT_SHOW_UI_DELAY_MS % 1000) * 1000000L };
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR) { }
     }
-    if (c->main_appearance) {
-        cf_ref_t uuid = NULL;
+    pthread_mutex_lock(&g_session_lock);
+    if (g_main_display.session == c->session) ui = g_main_display.night;
+    pthread_mutex_unlock(&g_session_lock);
+    if (c->appearance == MAIN_APPEARANCE_START || c->appearance == MAIN_APPEARANCE_UPDATE) {
+        int active;
+        sync_main_appearance(cf, send, c->session);
+        /* Stock repeats its global night mode after showUI. Reassert the map
+         * setting last, even if the earlier request was acknowledged. */
         pthread_mutex_lock(&g_session_lock);
-        if (send && g_main_display.session == c->session && g_main_display.ready &&
-                g_main_display.night >= 0 && g_main_display.uuid) {
-            uuid = cf->retain(g_main_display.uuid);
-            night = g_main_display.night;
-        }
+        active = g_session == c->session;
         pthread_mutex_unlock(&g_session_lock);
-        if (uuid) {
-            send_map_appearance(cf, send, c->session, night, 0, uuid);
-            cf->release(uuid);
+        map = cluster_theme();
+        if (send && active && map >= 0 && ui >= 0) {
+            send_appearance(cf, send, c->session, ui, 0, NULL, 1);
+            send_appearance(cf, send, c->session, map, 0, NULL, 0);
         }
         return;
     }
     if (!send) {
         LOG_WARN(LOG_MODULE, "cluster display commands not sent: AirPlayReceiverSessionSendCommand unresolved");
     } else {
+        if (c->show_ui || c->appearance == CLUSTER_SELECTION) forget_theme();
         if (c->show_ui) {
-            forget_theme();
-            send_command(cf, send, c->session, "showUI", ALT_DISPLAY_URL, -1, -1, 0);
-            night = mmi_night();
+            send_command(cf, send, c->session, "showUI", ALT_DISPLAY_URL, -1, -1, 0, NULL);
+            map = cluster_theme();
         }
-        if (night >= 0 && begin_theme(c->session, night, &generation)) {
-            /* The phone answered day mode with status 0 and kept the cluster map dark (map24):
-             * a value it already holds is no change.  Stock's own setNightMode, without a uuid
-             * on every MMI change, sets that value although the cluster map does not follow it
-             * (map23).  So every change goes as a real switch: the opposite first, then the new
-             * value.  A value the display already shows is not sent again. */
-            struct timespec gap = { ALT_NIGHT_TOGGLE_MS / 1000, (ALT_NIGHT_TOGGLE_MS % 1000) * 1000000L };
-            int accepted = send_command(cf, send, c->session, "setNightMode", NULL, -1, !night,
-                                        theme_context(generation, 0)) == 0;
-            while (nanosleep(&gap, &gap) != 0 && errno == EINTR) { }
-            accepted &= send_command(cf, send, c->session, "setNightMode", NULL, -1, night,
-                                     theme_context(generation, 1)) == 0;
-            accepted &= send_map_appearance(cf, send, c->session, night, theme_context(generation, 2), NULL) == 0;
+        if (map >= 0 && begin_theme(c->session, map, &generation)) {
+            /* Keep the legacy boolean without inverting the display first. */
+            int accepted = send_command(cf, send, c->session, "setNightMode", NULL, -1, mode_of(map),
+                                        theme_context(generation, 0), NULL) == 0;
+            if (c->show_ui) sync_main_appearance(cf, send, c->session);
+            accepted &= send_appearance(cf, send, c->session, ui >= 0 ? ui : mode_of(map),
+                                        theme_context(generation, 1), NULL, 1) == 0;
+            accepted &= send_appearance(cf, send, c->session, map, theme_context(generation, 2), NULL, 0) == 0;
             finish_theme(generation, accepted);
         }
-        if (c->keyframe) send_command(cf, send, c->session, "forceKeyFrame", NULL, -1, -1, 0);
+        if (c->keyframe) send_command(cf, send, c->session, "forceKeyFrame", NULL, -1, -1, 0, NULL);
         for (i = 0; i < (c->zoom < 0 ? -c->zoom : c->zoom); ++i)
-            send_command(cf, send, c->session, "changeMapZoomLevel", NULL, c->zoom > 0, -1, 0);
+            send_command(cf, send, c->session, "changeMapZoomLevel", NULL, c->zoom > 0, -1, 0, NULL);
     }
 }
 
@@ -566,8 +610,8 @@ static void *commands_thread(void *unused) {
 }
 
 /* Takes over a session reference the caller holds. */
-static void send_commands_soon(const cflite_t *cf, void *session, int show_ui, int keyframe, int zoom, int night,
-                               enum main_appearance main_appearance) {
+static void send_commands_soon(const cflite_t *cf, void *session, int show_ui, int keyframe, int zoom, int map,
+                               enum appearance_event appearance) {
     alt_commands_t *c = (alt_commands_t *)calloc(1, sizeof(*c));
     pthread_t thread;
     int failed = ENOMEM, queued = 0;
@@ -576,8 +620,8 @@ static void send_commands_soon(const cflite_t *cf, void *session, int show_ui, i
         c->show_ui = show_ui;
         c->keyframe = keyframe;
         c->zoom = zoom;
-        c->night = night;
-        c->main_appearance = main_appearance;
+        c->map = map;
+        c->appearance = appearance;
         pthread_mutex_lock(&g_commands_lock);
         if (!g_commands_worker && (failed = pthread_create(&thread, NULL, commands_thread, NULL)) == 0) {
             pthread_detach(thread);
@@ -653,24 +697,27 @@ static void on_zoom(uint16_t type, uint8_t flags, const uint8_t *payload, uint32
     send_commands_soon(cf, session, 0, 0, steps, -1, NO_MAIN_APPEARANCE);
 }
 
-/* CMD_MOST_MAP_APPEARANCE (bus thread): [u8 night], the MMI's night mode - at CarPlay start and on
+/* CMD_MOST_MAP_APPEARANCE (bus thread): [night, explicit selection, BAP colour], the resolved cluster mode at CarPlay start and on
  * every change.  Kept for the next showUI; sent at once while a session is held. */
 static void on_appearance(uint16_t type, uint8_t flags, const uint8_t *payload, uint32_t len, void *ctx) {
     const cflite_t *cf = cflite();
     void *session;
-    int night;
+    int map, selected;
     (void)type;
     (void)flags;
     (void)ctx;
-    if (len < 1) return;
-    night = payload[0] != 0;
-    __sync_lock_test_and_set(&g_night, night);
-    if (!cf || !(session = held_session(cf))) {
-        LOG_WARN(LOG_MODULE, "MMI night mode %d: kept for the cluster display's showUI", night);
-        return;
+    if (!payload || len < 1 || len > 3 || payload[0] > 1) return;
+    selected = len >= 2 && payload[1];
+    map = payload[0]; /* Older one- and two-byte frames have no preference. */
+    if (len == 3) {
+        if (payload[2] > 2) return;
+        if (payload[2] != 2) map = payload[2] ? FIXED_DARK : FIXED_LIGHT;
     }
-    LOG_WARN(LOG_MODULE, "MMI night mode %d: setNightMode for the cluster display", night);
-    send_commands_soon(cf, session, 0, 0, 0, night, NO_MAIN_APPEARANCE);
+    __sync_lock_test_and_set(&g_cluster_theme, map);
+    LOG_WARN(LOG_MODULE, "Cluster map mode=%d setting=%d (%s)", mode_of(map), setting_of(map),
+             selected ? "driver selection" : "sync");
+    if (!cf || !(session = held_session(cf))) return;
+    send_commands_soon(cf, session, 0, 0, 0, map, selected ? CLUSTER_SELECTION : NO_MAIN_APPEARANCE);
 }
 
 static void most_map_init(void) {

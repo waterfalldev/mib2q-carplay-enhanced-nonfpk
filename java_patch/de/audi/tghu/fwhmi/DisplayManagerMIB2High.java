@@ -580,7 +580,7 @@ public class DisplayManagerMIB2High extends DisplayManager implements IDisplayLi
      * (10/1/0), AltScreenModule (30 on the VC's ctx 80) or anything else.  A terminal's new value is
      * logged at INFO (the VC switches terminal 1 on every context change), a substituted rate at
      * WARN.  While CarPlay guidance is active on a MOST cluster, MostPresentation.substituteRate
-     * raises stock's full rate in every view it streams; SENT_RATES is what reached the
+     * selects the map or arrows rate for full-rate streams; SENT_RATES is what reached the
      * display service.  Static arrays: they must also exist on an instance the constructor did
      * not initialise. */
     private static final int[] REQUESTED_RATES = new int[] { -1, -1, -1, -1, -1, -1, -1, -1 };

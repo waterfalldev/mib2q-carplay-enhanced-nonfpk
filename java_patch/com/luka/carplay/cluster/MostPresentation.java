@@ -183,23 +183,15 @@ public final class MostPresentation {
         return ctx;
     }
 
-    /* Stock streams terminal 1 at 10 fps when the cluster reports KOMO data rate 2 and at
-     * 1 fps at data rate 1 (measured in v20).  While CarPlay's arrows are composed on a MOST
-     * cluster, stock's full rate becomes CARPLAY_RATE (the Virtual Cockpit's rate) in every view
-     * it streams; while the phone's map is composed, CARPLAY_MAP_RATE: at 30 the cluster kept
-     * dropping its KOMO data rate to 1 on the map view (map24, map25: 38 s at 1 fps), and 60
-     * showed about a picture a second (map24).  15 takes every second picture of the phone's 30.
-     * 1 and 0 pass through: the rate only rises where stock already streams at full rate.
-     * DisplayManagerMIB2High re-sends stock's last request on every composition edge, so a stock
-     * session without CarPlay keeps stock's rate. */
+    /* Substitute only the stock full-rate request. Preserve low-power and stopped
+     * streams, and use the independent arrows rate when the map is absent. */
     static final int STOCK_FULL_RATE = 10;
     static final int CARPLAY_RATE = 30;
-    static final int CARPLAY_MAP_RATE = 15;
 
     /** The update rate the DisplayManager sends for a stock terminal request. */
     public static int substituteRate(int terminal, int rate) {
         if (terminal != TERMINAL_CLUSTER || rate != STOCK_FULL_RATE) return rate;
-        if (MAP.applied) return CARPLAY_MAP_RATE;
+        if (MAP.applied) return MostMapConfig.FPS;
         return ARROWS.applied ? CARPLAY_RATE : rate;
     }
 

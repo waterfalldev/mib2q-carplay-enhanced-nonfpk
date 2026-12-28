@@ -26,6 +26,7 @@
 #ifndef CLUSTER_VIDEO_RING_H
 #define CLUSTER_VIDEO_RING_H
 
+#include "most_map_fps.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <semaphore.h>
@@ -46,7 +47,7 @@
 #define CVR_DATA_BYTES   (1u << 20)             /* about 4 s of the cluster map (map11: frames <= 43 KB) */
 #endif
 #define CVR_RECORD_MAX   (CVR_DATA_BYTES / 4)   /* the largest record, its header included */
-#define CVR_KEY_WAIT     60                     /* frames passed over waiting for a key frame before asking */
+#define CVR_KEY_WAIT     (2 * MOST_MAP_FPS)     /* two nominal seconds without an IDR */
 
 #define CVR_CONFIG       0x0001u
 #define CVR_FRAME        0x0002u
@@ -280,13 +281,42 @@ static inline void cvr_reader_restart(cvr_reader_t *r) {
 static inline void cvr_reader_request_key(cvr_reader_t *r) {
     __sync_fetch_and_add(&r->h->keyframe_requests, 1u);
     r->wants_key = 0;
+    r->waited = 0;   /* allow another request if the first one gets no IDR */
+}
+
+/* After reading a late frame header, skip obsolete work only if an independent
+ * replacement is already queued. Never wait for a key or skip a reference
+ * frame needed by the next picture. Positions wrap modulo 2^32. */
+static inline int cvr_reader_catch_up(cvr_reader_t *r, const cvr_record_t *rec, uint64_t now_ns) {
+    cvr_header_t *h = r->h;
+    uint32_t key, config, pending;
+    if (!(rec->flags & CVR_FRAME) || !rec->time_ns || now_ns <= rec->time_ns ||
+        now_ns - rec->time_ns < 1000000000ull / MOST_MAP_FPS) return 0;
+    if (!(cvr_load(&h->have) & CVR_HAVE_KEY)) return 0;
+    /* The writer publishes a config before the IDR that depends on it.
+     * Read head last so a concurrent config cannot look outside the queue. */
+    key = cvr_load(&h->key_pos);
+    config = cvr_load(&h->config_pos);
+    pending = cvr_load(&h->head) - r->pos;
+    if (pending > CVR_DATA_BYTES || key == r->pos || key - r->pos >= pending || cvr_reader_overwritten(r, key) ||
+        cvr_load(&h->session) != r->session || cvr_load(&h->epoch) != r->epoch) return 0;
+    if (config - r->pos < pending) {
+        /* A config after the key needs its own IDR. Keep playing in order. */
+        if (config - r->pos > key - r->pos) return 0;
+        r->pos = config;
+        r->state = CVR_AT_CONFIG;
+    } else {
+        r->pos = key;
+    }
+    return 1;
 }
 
 /* The next record a decoder needs: 1 with its header in *rec and its payload in
  * out[0..rec->bytes); 0 when there is none yet.  A new writer, a new stream or a lost record
  * starts over at the stream's newest config, then its newest key frame; other frames before a
  * key frame are passed over, as are payloads bigger than `cap`. */
-static inline int cvr_reader_next(cvr_reader_t *r, cvr_record_t *rec, uint8_t *out, uint32_t cap) {
+static inline int cvr_reader_next_at(cvr_reader_t *r, cvr_record_t *rec, uint8_t *out, uint32_t cap,
+                                     uint64_t now_ns) {
     cvr_header_t *h = r->h;
     const uint8_t *data;
     uint32_t epoch, session;
@@ -362,6 +392,8 @@ static inline int cvr_reader_next(cvr_reader_t *r, cvr_record_t *rec, uint8_t *o
             if (++r->waited == CVR_KEY_WAIT) r->wants_key = 1;
             continue;
         }
+        /* Avoid copying compressed bytes we already know the decoder can skip. */
+        if (now_ns && cvr_reader_catch_up(r, rec, now_ns)) continue;
         memcpy(out, data + offset + sizeof(*rec), rec->bytes);
         CVR_FENCE();
         if (cvr_reader_overwritten(r, r->pos)) {
@@ -379,6 +411,11 @@ static inline int cvr_reader_next(cvr_reader_t *r, cvr_record_t *rec, uint8_t *o
         return 1;
     }
     return 0;
+}
+
+/* Sequential readers do not discard late frames. */
+static inline int cvr_reader_next(cvr_reader_t *r, cvr_record_t *rec, uint8_t *out, uint32_t cap) {
+    return cvr_reader_next_at(r, rec, out, cap, 0);
 }
 
 /* A monotonic-clock wait on the ring's semaphore, where the C library has one. */

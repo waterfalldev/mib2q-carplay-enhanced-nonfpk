@@ -29,12 +29,16 @@ static int intact(const cvr_record_t *r, const uint8_t *payload) {
     return 1;
 }
 
-static void put(cvr_writer_t *w, uint32_t bytes, uint32_t flags) {
+static void put_at(cvr_writer_t *w, uint32_t bytes, uint32_t flags, uint64_t ns) {
     uint32_t start, i;
     uint8_t *p = cvr_writer_begin(w, bytes, &start);
     if (!p) return;
     for (i = 0; i < bytes; ++i) p[i] = fill(w->session, w->seq, i);
-    cvr_writer_commit(w, start, bytes, flags, 0);
+    cvr_writer_commit(w, start, bytes, flags, ns);
+}
+
+static void put(cvr_writer_t *w, uint32_t bytes, uint32_t flags) {
+    put_at(w, bytes, flags, 0);
 }
 
 /* The next record's flags and sequence, or -1 when there is none; payload checked. */
@@ -86,6 +90,35 @@ static void basics(void) {
     take(&r, NULL);
     take(&r, NULL);
 
+    {
+        cvr_record_t rec;
+        const uint64_t period = 1000000000ull / MOST_MAP_FPS;
+        put_at(&w, 100, CVR_FRAME, 1000);
+        put_at(&w, 100, CVR_FRAME, 1000);
+        check(cvr_reader_next_at(&r, &rec, g_out, sizeof(g_out), 1000 + 5 * period) && rec.seq == w.seq - 2,
+              "even a late frame is needed if only dependent frames follow");
+        put_at(&w, 1000, CVR_FRAME, 1000);
+        put_at(&w, 600, CVR_FRAME | CVR_KEY, 1000);
+        put(&w, 100, CVR_FRAME);
+        check(cvr_reader_next_at(&r, &rec, g_out, sizeof(g_out), 1000 + period - 1) && rec.seq == w.seq - 4,
+              "no skip below one frame of backlog");
+        g_out[900] = 0x55;
+        check(cvr_reader_next_at(&r, &rec, g_out, sizeof(g_out), 1000 + period)
+              && rec.flags == (CVR_FRAME | CVR_KEY) && rec.seq == w.seq - 2 && intact(&rec, g_out)
+              && g_out[900] == 0x55 && take(&r, &seq) == CVR_FRAME && seq == w.seq - 1,
+              "skip the stale payload copy, return the IDR and preserve its dependent frame");
+
+        put_at(&w, 100, CVR_FRAME, 1000);
+        put_at(&w, 600, CVR_FRAME | CVR_KEY, 1000);
+        put(&w, 40, CVR_CONFIG);
+        check(cvr_reader_next_at(&r, &rec, g_out, sizeof(g_out), 1000 + period) && rec.seq == w.seq - 3,
+              "never pair a later config with an older IDR");
+        put(&w, 600, CVR_FRAME | CVR_KEY);
+        check(cvr_reader_next_at(&r, &rec, g_out, sizeof(g_out), 1000 + period) && rec.flags == CVR_CONFIG
+              && rec.seq == w.seq - 2 && take(&r, &seq) == (CVR_FRAME | CVR_KEY) && seq == w.seq - 1,
+              "catch-up includes the new config before its key frame");
+    }
+
     /* A config followed by frames but no key frame: passed over, then asked for. */
     cvr_writer_new_session(&w);
     put(&w, 40, CVR_CONFIG);
@@ -99,6 +132,8 @@ static void basics(void) {
     cvr_reader_request_key(&r);
     check(!r.wants_key && cvr_writer_requests(&w) == 1 && cvr_writer_requests(&w) == 0,
           "the request reaches the writer once");
+    for (i = 0; i < 2 * MOST_MAP_FPS; ++i) put(&w, 100, CVR_FRAME);
+    check(take(&r, NULL) == -1 && r.wants_key, "two more nominal seconds without a key allow a retry");
     put(&w, 40, CVR_CONFIG);
     put(&w, 2000, CVR_FRAME | CVR_KEY);
     check(take(&r, NULL) == (int)CVR_CONFIG && take(&r, NULL) == (int)(CVR_FRAME | CVR_KEY),

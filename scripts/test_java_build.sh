@@ -13,6 +13,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 source_fixture="$work/source tree with spaces"
 mkdir -p "$source_fixture/scripts" "$BUILD_TEST_RESULTS"
+mkdir -p "$source_fixture/common" "$source_fixture/tools"
+cp -R "$ROOT/tools/java" "$source_fixture/tools/"
 cp -R "$ROOT/java_patch" "$ROOT/java_resources" "$source_fixture/"
 cp -R "$ROOT/scripts/java" "$source_fixture/scripts/"
 export SOURCE_ROOT=$source_fixture CARPLAY_BUILD_ID=java-build-regression
@@ -35,6 +37,10 @@ expect_failure() {
     fi
     echo "PASS $name (failed before publishing a JAR)"
 }
+
+printf '#define MOST_MAP_FPS 0\n' > "$source_fixture/common/most_map_fps.h"
+expect_failure invalid-map-rate 'MOST_MAP_FPS must be a positive integer'
+cp "$ROOT/common/most_map_fps.h" "$source_fixture/common/"
 
 build 'reproducible first' || { cat "$BUILD_TEST_RESULTS/reproducible first.log" >&2; exit 1; }
 build 'reproducible second' || { cat "$BUILD_TEST_RESULTS/reproducible second.log" >&2; exit 1; }

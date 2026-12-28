@@ -1,8 +1,8 @@
 /*
  * The phone's cluster stream as the renderer receives it: while the map window wants pictures,
  * one thread follows the hook's frame ring (common/cluster_video_ring.h) from the stream's
- * newest config and key frame and feeds every access unit to the hardware decoder
- * (cluster_decoder.h), starting over there whenever the decoder missed one.  When the ring
+ * newest config and key frame. If behind, it may jump to an already queued IDR.
+ * Missed decoder input restarts from the newest decodable point. When the ring
  * holds no decodable point it asks for a key frame (at most every CV_KEYFRAME_RETRY_MS).  The
  * decoder is closed when the window no longer wants pictures or the stream stops.
  */

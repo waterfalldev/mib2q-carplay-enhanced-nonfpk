@@ -120,6 +120,7 @@ static int fake_set(omx_component_t *c, uint32_t index, void *p) {
             s->video.color = d->video.color;
         }
         s->count_actual = d->count_actual;
+        s->video.framerate_q16 = d->video.framerate_q16;
         s->video.width = d->video.width;
         s->video.height = d->video.height;
         s->video.compression = d->video.compression;
@@ -366,6 +367,8 @@ int main(void) {
           "a frame before any config opens nothing");
     check(cluster_decoder_feed(1, 1, f.config, sizeof(f.config), 0) == 0 && f.live_handles == 1,
           "the stream's config opens the decoder");
+    check(f.port[0].video.framerate_q16 == MOST_MAP_FPS * 65536u
+          && f.port[1].video.framerate_q16 == MOST_MAP_FPS * 65536u, "both OMX ports use the MOST map rate");
     check(f.state == OMX_STATE_EXECUTING && f.port[1].video.color == FAKE_TILED, "executing, output TILE_4x2");
     check(f.port[0].count_actual == CD_INPUT_BUFFERS && f.port[1].count_actual == 3 + CD_OUTPUT_EXTRA
           && f.port[0].video.compression == OMX_CODING_AVC && f.port[0].video.width == CD_WIDTH,

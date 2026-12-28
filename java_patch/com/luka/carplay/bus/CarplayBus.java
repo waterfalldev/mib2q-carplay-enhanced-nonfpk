@@ -80,7 +80,7 @@ public final class CarplayBus {
     public static final int CMD_APPLINKS_REFRESH = 0x011F; /* [u8 1] or ASCII bundleID */
     public static final int CMD_AUDIO_TYPE_ACK   = 0x0120; /* [u8 audioType] responseUpdateMainAudioType ACK */
     public static final int CMD_MOST_MAP_ZOOM       = 0x0122;   /* [i8 signed MapScale step] for the MOST map */
-    public static final int CMD_MOST_MAP_APPEARANCE = 0x0123;   /* [u8 night 0/1] for the MOST map's cluster display */
+    public static final int CMD_MOST_MAP_APPEARANCE = 0x0123;   /* [night, explicit selection, BAP colour (0 day, 1 night, 2 auto)] */
 
     public interface Listener {
         void onFrame(int type, int flags, byte[] payload, int len);

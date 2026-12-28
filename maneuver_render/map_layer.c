@@ -11,32 +11,35 @@
 #include <time.h>
 
 static unsigned g_window, g_serial;
-static int g_have;
+static int g_have = -1;
 
 static int64_t now_ns(void) { return (int64_t)alt_timing_now_us() * 1000; }
 
-void map_layer_tick(void) {
+static void present_latest(int fresh) {
     unsigned char *y, *uv;
     int w, h, y_stride, uv_stride, have;
     unsigned window;
-    have = g_have = platform_map_window(&w, &h, &window);
-    cluster_video_want(have);
+    have = platform_map_window(&w, &h, &window);
+    if (have != g_have) cluster_video_want(have);
+    g_have = have;
     if (!have) return;
     if (window != g_window) g_serial = 0;           /* a new window gets the newest picture at once */
-    if (!cluster_decoder_fresh(g_serial) || !platform_map_nv12_buffer(&y, &y_stride, &uv, &uv_stride))
+    if ((!fresh && !cluster_decoder_fresh(g_serial)) || !platform_map_nv12_buffer(&y, &y_stride, &uv, &uv_stride))
         return;
     if (!cluster_decoder_copy(&g_serial, y, y_stride, uv, uv_stride, w, h) || !platform_map_nv12_post()) return;
     if (window != g_window) fprintf(stderr, "map_layer: the phone's cluster map on map window %u\n", window);
     g_window = window;
 }
 
+void map_layer_tick(void) { present_latest(0); }
+
 void map_layer_sleep(int64_t ns) {
     const int64_t deadline = now_ns() + ns;
     int64_t left = ns;
-    while (g_have && left > 0) {
+    while (g_have > 0 && left > 0) {
         unsigned before = g_serial;
         if (!cluster_decoder_wait(g_serial, left)) return;     /* it slept until the deadline */
-        map_layer_tick();
+        present_latest(1);  /* wait checked freshness; copy still claims the latest under lock */
         left = deadline - now_ns();
         if (g_serial == before) break;          /* not shown (no buffer): sleep the rest, no spin */
     }
@@ -65,6 +68,7 @@ static void *map_main(void *unused) {
         map_layer_sleep(MAP_CHECK_MS * 1000000LL);
     }
     cluster_video_want(0);
+    g_have = 0;
     return NULL;
 }
 

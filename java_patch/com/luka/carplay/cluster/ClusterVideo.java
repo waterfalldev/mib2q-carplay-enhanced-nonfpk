@@ -66,7 +66,7 @@ public final class ClusterVideo implements CarplayBus.Listener {
         synchronized (this) {
             night = on ? 1 : 0;
         }
-        sendNightMode("MMI");
+        sendNightMode("MMI", false);
     }
 
     /** The cluster's Light / Dark / Automatic map setting (AltScreenCombiBAPListener), at start-up
@@ -79,17 +79,20 @@ public final class ClusterVideo implements CarplayBus.Listener {
             colour = c;
             if (!running) return;   /* applied when CarPlay starts */
         }
-        sendNightMode("cluster setting");
+        sendNightMode("cluster setting", true);
     }
 
-    private void sendNightMode(String why) {
+    private void sendNightMode(String why, boolean selected) {
         int n, c;
         synchronized (this) {
             c = colour;
             n = c == COLOUR_DAY ? 0 : c == COLOUR_NIGHT ? 1 : night;
         }
         if (n < 0) return;
-        boolean sent = CarplayBus.getInstance().sendBinary(CarplayBus.CMD_MOST_MAP_APPEARANCE, new byte[] { (byte) n });
+        // Automatic and Light can both mean day. Explicit choices must reach
+        // the app even if it acknowledged the same mode earlier.
+        byte[] payload = new byte[] { (byte) n, (byte) (selected ? 1 : 0), (byte) c };
+        boolean sent = CarplayBus.getInstance().sendBinary(CarplayBus.CMD_MOST_MAP_APPEARANCE, payload);
         Log.w(TAG, (n == 1 ? "night" : "day") + " mode for the cluster display (" + why + ", cluster "
             + (c == COLOUR_DAY ? "light" : c == COLOUR_NIGHT ? "dark" : "automatic") + ")"
             + (sent ? "" : ": not sent, no hook connection"));
@@ -124,6 +127,6 @@ public final class ClusterVideo implements CarplayBus.Listener {
             MostPresentation.setMapLive(live);
         }
         Log.i(TAG, "cluster stream " + s + (on ? " live" : " ended"));
-        if (on) sendNightMode("stream live");
+        if (on) sendNightMode("stream live", false);
     }
 }

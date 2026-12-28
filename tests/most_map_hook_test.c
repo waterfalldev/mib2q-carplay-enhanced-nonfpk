@@ -210,6 +210,7 @@ const void *CFRetain(const void *p) { return retain((obj *)p); }
 static char g_sent_type[SENT_MAX][32], g_sent_uuid[SENT_MAX][64], g_sent_url[SENT_MAX][64];
 static int64_t g_sent_zoom[SENT_MAX];      /* zoomDirection, or -1 */
 static int g_sent_night[SENT_MAX];         /* nightMode: 1 true, 0 false, -1 absent */
+static int64_t g_sent_setting[SENT_MAX];
 static int64_t g_sent_mode[SENT_MAX];      /* appearanceMode, or -1 */
 static int g_sent;
 static pthread_mutex_t g_send_test_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -283,6 +284,10 @@ int AirPlayReceiverSessionSendCommand(void *session, const void *command,
         zoom = params ? (obj *)CFDictionaryGetValue(params, zk) : NULL;
         CFRelease(zk);
         g_sent_mode[g_sent] = zoom && zoom->kind == K_NUMBER ? zoom->number : -1;
+        zk = CFStringCreateWithCString(NULL, "appearanceSetting", 0);
+        zoom = params ? (obj *)CFDictionaryGetValue(params, zk) : NULL;
+        CFRelease(zk);
+        g_sent_setting[g_sent] = zoom && zoom->kind == K_NUMBER ? zoom->number : -1;
         snprintf(g_sent_uuid[g_sent], sizeof(g_sent_uuid[0]), "%s", text_at(params, "uuid"));
         snprintf(g_sent_url[g_sent], sizeof(g_sent_url[0]), "%s", text_at(params, "url"));
         snprintf(g_sent_type[g_sent], sizeof(g_sent_type[0]), "%s", text_at(command, "type"));
@@ -604,7 +609,7 @@ static void server_info(void) {
           && strcmp(str(cluster, "initialURL"), "maps:/car/instrumentcluster/map") == 0
           && num(cluster, "widthPixels") == 800 && num(cluster, "heightPixels") == 298
           && num(cluster, "widthPhysical") == 160 && num(cluster, "heightPhysical") == 60
-          && num(cluster, "maxFPS") == 15 && num(cluster, "features") == 2
+          && num(cluster, "maxFPS") == MOST_MAP_FPS && num(cluster, "features") == 2
           && num(cluster, "primaryInputDevice") == 3 && num(cluster, "initialViewArea") == 0,
           "the cluster display: its UUID, type 111, the cluster-map URL, the map's size, knob-driven");
     area = get(cluster, "viewAreas") ? get(cluster, "viewAreas")->values[0] : NULL;
@@ -620,13 +625,32 @@ static void server_info(void) {
     check(g_live == live, "stock's /info was released when replaced: %d live", g_live - live);
 }
 
+static int main_theme_at(int i, int night) {
+    return strcmp(g_sent_type[i], "setNightMode") == 0 && g_sent_night[i] == night
+        && strcmp(g_sent_uuid[i], "stock-primary-screen") == 0
+        && strcmp(g_sent_type[i + 1], "uiAppearanceUpdate") == 0 && g_sent_mode[i + 1] == night
+        && strcmp(g_sent_uuid[i + 1], "stock-primary-screen") == 0 && g_sent_setting[i + 1] == 0
+        && strcmp(g_sent_type[i + 2], "mapAppearanceUpdate") == 0 && g_sent_mode[i + 2] == night
+        && strcmp(g_sent_uuid[i + 2], "stock-primary-screen") == 0 && g_sent_setting[i + 2] == 0;
+}
+
+static int light_cluster_at(int i) {
+    return strcmp(g_sent_type[i], "uiAppearanceUpdate") == 0 && g_sent_mode[i] == 1
+        && strcmp(g_sent_uuid[i], ALT_DISPLAY_UUID) == 0 && g_sent_setting[i] == 0
+        && strcmp(g_sent_type[i + 1], "mapAppearanceUpdate") == 0 && g_sent_mode[i + 1] == 0
+        && strcmp(g_sent_uuid[i + 1], ALT_DISPLAY_UUID) == 0 && g_sent_setting[i + 1] == 1;
+}
+
 static void primary_map_appearance(void) {
-    static const int primary_only[] = {110};
+    static const int primary_only[] = {110}, cluster_only[] = {111};
     obj *session = dict(), *request = setup_request(primary_only, 1), *reply = dict();
     obj *info = dict(), *displays = array(), *primary = dict();
     void *advertisement = info;
     hook_setup_ctx_t setup = {0};
     int sent = g_sent;
+    most_map_module_def.on_init();
+    uint8_t light[] = {0, 0, 0};
+    g_appearance_handler(CMD_MOST_MAP_APPEARANCE, BUS_FLAG_BINARY, light, sizeof(light), NULL);
     cf_set_cstring(cflite(), primary, "uuid", "stock-primary-screen");
     CFArrayAppendValue(displays, primary);
     CFRelease(primary);
@@ -634,20 +658,45 @@ static void primary_map_appearance(void) {
     CFRelease(displays);
     put_num(info, "nightMode", 1);
     most_map_module_def.airplay.on_server_info_replace(session, &advertisement);
+    displays = get((obj *)advertisement, "displays");
+    check(displays && displays->count == 2 && get(displays->values[0], "nightMode") == &g_true
+          && get(displays->values[1], "nightMode") == &g_false,
+          "advertise a dark Dashboard and a light cluster as independent booleans");
+    check(num(displays->values[0], "uiAppearanceMode") == 1 && num(displays->values[0], "mapAppearanceMode") == 1
+          && num(displays->values[0], "uiAppearanceSetting") == 0 && num(displays->values[0], "mapAppearanceSetting") == 0
+          && num(displays->values[1], "uiAppearanceMode") == 1 && num(displays->values[1], "mapAppearanceMode") == 0
+          && num(displays->values[1], "uiAppearanceSetting") == 0 && num(displays->values[1], "mapAppearanceSetting") == 1,
+          "only the cluster map has a Light override");
     CFRelease(advertisement);
     setup.request = request;
     setup.response = reply;
     setup.session = session;
     most_map_module_def.airplay.on_setup_response(&setup);
-    WAIT_WHILE(1000, g_sent < sent + 1 || session->refs != 1);
-    check(g_sent == sent + 1 && strcmp(g_sent_type[sent], "mapAppearanceUpdate") == 0
-          && strcmp(g_sent_uuid[sent], "stock-primary-screen") == 0 && g_sent_mode[sent] == 1,
-          "primary-only SETUP applies the MMI night mode to the main map");
-    most_map_module_def.airplay.on_night_mode(session, 0);
-    WAIT_WHILE(1000, g_sent < sent + 2 || session->refs != 1);
-    check(g_sent == sent + 2 && strcmp(g_sent_uuid[sent + 1], "stock-primary-screen") == 0 && g_sent_mode[sent + 1] == 0,
-          "stock day/night changes update the main map independently of the cluster");
+    WAIT_WHILE(1000, g_sent < sent + 3 || session->refs != 1);
+    check(g_sent == sent + 3 && main_theme_at(sent, 1), "Dashboard starts dark before opening Maps");
+
+    CFRelease(request);
+    CFRelease(reply);
+    setup.request = request = setup_request(cluster_only, 1);
+    setup.response = reply = dict();
+#ifdef CARPLAY_WIRELESS_ALT
+    if (cp_dio_owner_is_wireless()) key_available = 1;
+#endif
+    sent = g_sent;
+    most_map_module_def.airplay.on_setup_response(&setup);
+    WAIT_WHILE(1000, g_sent < sent + 8 || session->refs != 2);
+    check(g_sent == sent + 8 && g_sent_night[sent + 1] == 0 && main_theme_at(sent + 2, 1)
+          && light_cluster_at(sent + 5),
+          "cluster startup applies Light after the dark Dashboard");
+    sent = g_sent;
+    most_map_module_def.airplay.on_night_mode(session, 1);
+    WAIT_WHILE(1000, g_sent < sent + 5 || session->refs != 2);
+    check(g_sent == sent + 5 && main_theme_at(sent, 1)
+          && light_cluster_at(sent + 3),
+          "a stock night update leaves the cluster map on Light");
     most_map_module_def.airplay.on_teardown_final(session, NULL, 0);
+    check(refs_become(session, 1), "both displays release the session");
+    most_map_module_def.on_shutdown();
     most_map_module_def.airplay.on_night_mode(session, 1);
     check(session->refs == 1, "main map updates stop at session teardown");
     CFRelease(request);
@@ -913,27 +962,40 @@ static void night_mode(void) {
     session = cluster_setup();
     WAIT_WHILE(1000, g_sent < sent + 5);
     check(g_sent == sent + 5 && strcmp(g_sent_type[sent], "showUI") == 0
-          && strcmp(g_sent_type[sent + 1], "setNightMode") == 0 && g_sent_night[sent + 1] == 0
-          && strcmp(g_sent_type[sent + 2], "setNightMode") == 0 && g_sent_night[sent + 2] == 1
-          && strcmp(g_sent_uuid[sent + 2], ALT_DISPLAY_UUID) == 0
+          && strcmp(g_sent_type[sent + 1], "setNightMode") == 0 && g_sent_night[sent + 1] == 1
+          && strcmp(g_sent_uuid[sent + 1], ALT_DISPLAY_UUID) == 0
+          && strcmp(g_sent_type[sent + 2], "uiAppearanceUpdate") == 0 && g_sent_mode[sent + 2] == 1
           && strcmp(g_sent_type[sent + 3], "mapAppearanceUpdate") == 0 && g_sent_mode[sent + 3] == 1
-          && strcmp(g_sent_uuid[sent + 3], ALT_DISPLAY_UUID) == 0 && strcmp(g_sent_type[sent + 4], "forceKeyFrame") == 0,
-          "the next showUI is followed by setNightMode false then true (a real switch) and the dark map "
+          && strcmp(g_sent_uuid[sent + 2], ALT_DISPLAY_UUID) == 0 && strcmp(g_sent_type[sent + 4], "forceKeyFrame") == 0,
+          "the next showUI is followed by setNightMode directly to true and the dark map "
           "appearance for the cluster display, then forceKeyFrame");
     sent = g_sent;
     mmi_night(0);
     WAIT_WHILE(1000, g_sent < sent + 3 || session->refs != 2);
-    check(g_sent == sent + 3 && strcmp(g_sent_type[sent], "setNightMode") == 0 && g_sent_night[sent] == 1
-          && strcmp(g_sent_type[sent + 1], "setNightMode") == 0 && g_sent_night[sent + 1] == 0
+    check(g_sent == sent + 3 && strcmp(g_sent_type[sent], "setNightMode") == 0 && g_sent_night[sent] == 0
+          && strcmp(g_sent_type[sent + 1], "uiAppearanceUpdate") == 0 && g_sent_mode[sent + 1] == 0
           && strcmp(g_sent_uuid[sent + 1], ALT_DISPLAY_UUID) == 0
           && strcmp(g_sent_type[sent + 2], "mapAppearanceUpdate") == 0 && g_sent_mode[sent + 2] == 0
           && session->refs == 2,
-          "a change while the session is held: setNightMode true then false at once (a real switch), "
+          "a change while the session is held: day mode and UI at once, "
           "then the light map appearance");
     sent = g_sent;
     mmi_night(0);
     usleep(50000);
-    check(g_sent == sent && session->refs == 2, "the night mode the display already shows is not sent again");
+    check(g_sent == sent && session->refs == 2, "a repeated automatic update stays cached");
+    {
+        uint8_t choices[][3] = {{0,1,0}, {1,1,1}, {0,1,2}};
+        int i, settings[] = {1,2,0};
+        for (i = 0; i < 3; ++i) {
+            sent = g_sent;
+            g_appearance_handler(CMD_MOST_MAP_APPEARANCE, BUS_FLAG_BINARY, choices[i], 3, NULL);
+            WAIT_WHILE(1000, g_sent < sent + 3 || session->refs != 2);
+            check(g_sent == sent + 3 && g_sent_night[sent] == choices[i][0]
+                  && g_sent_mode[sent + 2] == choices[i][0] && g_sent_setting[sent + 2] == settings[i]
+                  && strcmp(g_sent_uuid[sent + 2], ALT_DISPLAY_UUID) == 0,
+                  "cluster selection %d reaches only the cluster map", i);
+        }
+    }
     most_map_module_def.airplay.on_teardown_final(session, NULL, 0);
     check(refs_become(session, 1), "the session goes as before: %d refs", session->refs);
     CFRelease(session);
@@ -942,7 +1004,7 @@ static void night_mode(void) {
 
 
 /* A wheel command is a worker barrier: it must follow exactly the expected theme batch.
- * This also proves failed retries retain the opposite -> target -> appearance order. */
+ * This also proves failed retries retain the night -> UI -> map order. */
 static int theme_request(obj *session, int night, int count) {
     int sent = g_sent, ok;
     mmi_night(night);
@@ -951,8 +1013,8 @@ static int theme_request(obj *session, int night, int count) {
     ok = g_sent == sent + count + 1
          && strcmp(g_sent_type[sent + count], "changeMapZoomLevel") == 0;
     if (count == 3) {
-        ok = ok && strcmp(g_sent_type[sent], "setNightMode") == 0 && g_sent_night[sent] == !night
-             && strcmp(g_sent_type[sent + 1], "setNightMode") == 0 && g_sent_night[sent + 1] == night
+        ok = ok && strcmp(g_sent_type[sent], "setNightMode") == 0 && g_sent_night[sent] == night
+             && strcmp(g_sent_type[sent + 1], "uiAppearanceUpdate") == 0 && g_sent_mode[sent + 1] == night
              && strcmp(g_sent_type[sent + 2], "mapAppearanceUpdate") == 0 && g_sent_mode[sent + 2] == night
              && strcmp(g_sent_uuid[sent], ALT_DISPLAY_UUID) == 0
              && strcmp(g_sent_uuid[sent + 1], ALT_DISPLAY_UUID) == 0
@@ -1132,6 +1194,7 @@ int main(int argc, char **argv) {
 #ifdef CARPLAY_WIRELESS_ALT
     if (argc == 2 && !strcmp(argv[1], "wireless")) {
         wireless_stream();
+        primary_map_appearance();
         shm_unlink(CVR_SHM_NAME);
         printf("most_map_hook_test (wireless): %d checks, %d failures\n", checks, failures);
         return failures ? 1 : 0;

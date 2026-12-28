@@ -1,5 +1,6 @@
 import com.luka.carplay.bus.CarplayBus;
 import com.luka.carplay.cluster.ClusterVideo;
+import com.luka.carplay.cluster.MostMapConfig;
 import com.luka.carplay.cluster.MostPresentation;
 import de.audi.tghu.fwhmi.DisplayManagerMIB2High;
 import java.io.DataInputStream;
@@ -166,12 +167,13 @@ public final class MostMapViewTest {
             while ((!MostPresentation.isActive() || !MostPresentation.isMapActive()) && System.currentTimeMillis() < end)
                 Thread.sleep(20);
             check(MostPresentation.isActive() && MostPresentation.isMapActive(), "Both views composed");
-            /* Stock's full rate: 15 while the phone's map is composed (the cluster throttled 30:
-             * map25), 30 for the arrows alone. */
+            /* The map rate takes precedence over arrows while both are composed. */
             final DisplayManagerMIB2High dmRef = r.dm;
             r.hmi.run(new Runnable() { public void run() { dmRef.setUpdateRate(1, 10); } });
             List<String> rate = r.dsi.drain();
-            check(rate.contains("setUpdateRate 4 15"), "Stock's 10 streams at 15 with the map composed: " + rate);
+            check(rate.contains("setUpdateRate 4 " + MostMapConfig.FPS), "Configured MOST map rate: " + rate);
+            check(MostPresentation.substituteRate(1, 1) == 1 && MostPresentation.substituteRate(1, 0) == 0,
+                "Map composition preserves low-power and stopped streams");
             r.dsi.drain();
             r.choose(73);
             r.choose(72);
@@ -235,8 +237,11 @@ public final class MostMapViewTest {
      *  signed step byte, or -128 when malformed. */
     private static int zoomFrame(DataInputStream in) throws Exception { return frame(in, CarplayBus.CMD_MOST_MAP_ZOOM); }
 
-    /* The one-byte value of the next bus frame of this type. */
     private static int frame(DataInputStream in, int wanted) throws Exception {
+        return frame(in, wanted, false, -1);
+    }
+
+    private static int frame(DataInputStream in, int wanted, boolean selected, int colour) throws Exception {
         while (true) {
             if (in.readInt() != CarplayBus.MAGIC) return -128;
             in.readInt();
@@ -246,7 +251,9 @@ public final class MostMapViewTest {
             byte[] body = new byte[len];
             in.readFully(body);
             if (type != wanted) continue;
-            return flags == CarplayBus.FLAG_BINARY && len == 1 ? body[0] : -128;
+            if (flags != CarplayBus.FLAG_BINARY || len != (colour >= 0 ? 3 : 1)) return -128;
+            if (colour >= 0 && (body[1] != (selected ? 1 : 0) || body[2] != colour)) return -128;
+            return body[0];
         }
     }
 
@@ -305,16 +312,18 @@ public final class MostMapViewTest {
             DataInputStream in = new DataInputStream(hook.getInputStream());
             int a = CarplayBus.CMD_MOST_MAP_APPEARANCE;
             video.setNightMode(true);
-            check(frame(in, a) == 0, "Cluster set to Light: day even when the MMI is at night");
+            check(frame(in, a, false, ClusterVideo.COLOUR_DAY) == 0, "Cluster set to Light: day even when the MMI is at night");
             video.setClusterColour(ClusterVideo.COLOUR_AUTO);
-            check(frame(in, a) == 1, "Automatic follows the MMI's night");
+            check(frame(in, a, true, ClusterVideo.COLOUR_AUTO) == 1, "Automatic follows the MMI's night");
             video.setNightMode(false);
-            check(frame(in, a) == 0, "Automatic follows the MMI back to day");
+            check(frame(in, a, false, ClusterVideo.COLOUR_AUTO) == 0, "Automatic follows the MMI back to day");
+            video.setClusterColour(ClusterVideo.COLOUR_DAY);
+            check(frame(in, a, true, ClusterVideo.COLOUR_DAY) == 0, "Automatic day to Light is an explicit selection");
             video.setClusterColour(ClusterVideo.COLOUR_NIGHT);
-            check(frame(in, a) == 1, "Changed to Dark while driving: night at once");
+            check(frame(in, a, true, ClusterVideo.COLOUR_NIGHT) == 1, "Changed to Dark while driving: night at once");
             byte[] live = "live:b:true\nstream:n:2\n".getBytes("UTF-8");
             video.onFrame(CarplayBus.EVT_MOST_MAP_VIDEO, 0, live, live.length);
-            check(frame(in, a) == 1, "A new stream gets the cluster's setting");
+            check(frame(in, a, false, ClusterVideo.COLOUR_NIGHT) == 1, "A new stream gets the cluster's setting");
         } finally {
             video.stop();
             video.setClusterColour(ClusterVideo.COLOUR_AUTO);

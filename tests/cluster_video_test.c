@@ -88,6 +88,10 @@ int main(void) {
     cluster_video_want(1);
     WAIT(g_fed >= 4, 2000);
     check(g_first[0] == 0x67 && g_first[1] == 0x65, "wanted again: from the config and key frame (%u)", g_fed);
+    closes = g_closes;
+    cluster_video_want(0);
+    WAIT(g_closes > closes, 1000);
+    check(g_closes > closes, "reader goes idle before shutdown");
     cluster_video_stop();
     WAIT(0, 200);
     cvr_writer_close(&w);

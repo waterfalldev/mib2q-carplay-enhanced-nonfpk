@@ -377,7 +377,7 @@ cc -std=gnu99 -O1 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-paramet
 if [ "$(uname)" = Darwin ]; then RT_LIB=; else RT_LIB=-lrt; fi
 printf '%-32s ' most_map_hook_test
 cc -std=gnu99 -O1 -Wall -Wextra -Werror -DENABLE_LOGGING=0 -DCARPLAY_WIRELESS_ALT=1 \
-    -DALT_SHOW_UI_DELAY_MS=10 -DALT_NIGHT_TOGGLE_MS=10 -DALT_HOLD_CONNECT_MS=400 "-DCVR_SHM_NAME=\"/cr_cluster_video_test$$\"" \
+    -DALT_SHOW_UI_DELAY_MS=10 -DALT_HOLD_CONNECT_MS=400 "-DCVR_SHM_NAME=\"/cr_cluster_video_test$$\"" \
     -Ihook -Icommon tests/most_map_hook_test.c hook/mostmap/most_map_hook.c hook/mostmap/cflite.c \
     -rdynamic -lpthread $RT_LIB -o "$OUT/most_map_hook"
 "$OUT/most_map_hook"

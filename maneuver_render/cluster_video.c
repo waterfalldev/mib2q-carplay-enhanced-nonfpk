@@ -10,12 +10,14 @@
 #include <stdio.h>
 #include <time.h>
 
-#define CV_BUSY_SLEEP_MS   4        /* between polls while units arrive, where the ring cannot wake (30 fps: one per 33 ms) */
+#define CV_BUSY_SLEEP_MS   4        /* between polls while units arrive, where the ring cannot wake */
 #define CV_IDLE_SLEEP_MS   100      /* the longest wait for a record; the poll once nothing came for CV_IDLE_AFTER_MS */
 #define CV_IDLE_AFTER_MS   2000
 #define CV_ATTACH_RETRY_MS 1000
 
 static int g_run, g_started, g_wanted;
+static pthread_mutex_t g_demand_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_demand = PTHREAD_COND_INITIALIZER;
 static pthread_t g_thread;
 
 static int running(void) { return __sync_fetch_and_add(&g_run, 0); }
@@ -42,7 +44,12 @@ static void *video_main(void *unused) {
         if (!__sync_fetch_and_add(&g_wanted, 0)) {
             if (decoding) cluster_decoder_close();
             decoding = 0;
-            pause_ms(CV_IDLE_SLEEP_MS);
+            /* Sleep until the window opens or shutdown starts. Recheck under
+             * the lock so an open during decoder teardown cannot be lost. */
+            pthread_mutex_lock(&g_demand_lock);
+            while (running() && !__sync_fetch_and_add(&g_wanted, 0))
+                pthread_cond_wait(&g_demand, &g_demand_lock);
+            pthread_mutex_unlock(&g_demand_lock);
             continue;
         }
         if (!attached) {
@@ -61,7 +68,7 @@ static void *video_main(void *unused) {
             cvr_reader_restart(&r);
             last_unit = now;
         }
-        if (cvr_reader_next(&r, &rec, unit, sizeof(unit))) {
+        if (cvr_reader_next_at(&r, &rec, unit, sizeof(unit), now * 1000ull)) {
             if (cluster_decoder_feed(rec.session, (rec.flags & CVR_CONFIG) != 0, unit, rec.bytes, rec.time_ns) > 0)
                 cvr_reader_restart(&r);                 /* it missed a unit: resume at a decodable point */
             last_unit = now;
@@ -99,11 +106,19 @@ void cluster_video_start(void) {
 
 void cluster_video_stop(void) {
     if (!g_started) return;
+    pthread_mutex_lock(&g_demand_lock);
     __sync_lock_test_and_set(&g_run, 0);
+    pthread_cond_signal(&g_demand);
+    pthread_mutex_unlock(&g_demand_lock);
     pthread_join(g_thread, NULL);
     g_started = 0;
 }
 
 void cluster_video_want(int wanted) {
-    __sync_lock_test_and_set(&g_wanted, wanted ? 1 : 0);
+    wanted = !!wanted;
+    if (__sync_fetch_and_add(&g_wanted, 0) == wanted) return;
+    pthread_mutex_lock(&g_demand_lock);
+    __sync_lock_test_and_set(&g_wanted, wanted);
+    if (wanted) pthread_cond_signal(&g_demand);
+    pthread_mutex_unlock(&g_demand_lock);
 }

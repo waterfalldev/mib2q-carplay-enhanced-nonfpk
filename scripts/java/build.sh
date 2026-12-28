@@ -12,6 +12,12 @@ BUILD_ID=${CARPLAY_BUILD_ID:-unknown}
 if [ -n "${STOCK_CN_JAR:-}" ]; then
     : "${CN_SOURCE_DIR:?The CN variant needs its patched sources (scripts/java/docker.sh prepares them)}"
 fi
+# Use the native stream rate for the Java display request as well.
+map_fps=$(awk '$1 == "#define" && $2 == "MOST_MAP_FPS" && NF == 3 {print $3}' "$SOURCE_ROOT/common/most_map_fps.h")
+[[ "$map_fps" =~ ^[1-9][0-9]{0,4}$ && "$map_fps" -le 65535 ]] || {
+    echo 'MOST_MAP_FPS must be a positive integer that fits the OMX Q16 rate' >&2
+    exit 1
+}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/tools" "$JAVA_OUTPUT"
@@ -30,6 +36,12 @@ build_variant() {
     mkdir -p "$dir/classes" "$dir/generated/com/luka/carplay/core"
     # Keep javac's small-file traffic on Linux storage rather than the host bind mount.
     cp -R "$source" "$dir/src"
+    cat > "$dir/src/com/luka/carplay/cluster/MostMapConfig.java" <<EOF
+package com.luka.carplay.cluster;
+public final class MostMapConfig {
+    public static final int FPS = $map_fps;
+}
+EOF
     cp "$stock" "$dir/stock.jar"
     local boot="$dir/stock.jar"
     if [ -n "$boot_input" ] && [ "$boot_input" != "$stock" ]; then
